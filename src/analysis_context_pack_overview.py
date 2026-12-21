@@ -16,7 +16,7 @@ from src.analysis_context_pack_prompt import (
     iter_analysis_context_pack_block_keys,
 )
 from src.market_phase_summary import MARKET_PHASE_SUMMARY_KEY
-from src.schemas.analysis_context_pack import ContextFieldStatus
+from src.schemas.analysis_context_pack import AnalysisContextBlock, ContextFieldStatus
 
 
 ANALYSIS_CONTEXT_PACK_OVERVIEW_KEY = "analysis_context_pack_overview"
@@ -92,7 +92,34 @@ def render_analysis_context_pack_overview(
         return None
 
 
-def extract_analysis_context_pack_overview(context_snapshot: Any) -> Optional[Dict[str, Any]]:
+def with_agent_news(overview: Optional[Dict[str, Any]], count: int, source: str = "Agent") -> Optional[Dict[str, Any]]:
+    """Finalize pre-tool coverage using only the subject's captured search results."""
+    if not overview or count <= 0:
+        return overview
+    news = next((b for b in overview["blocks"] if b["key"] == "news"), None)
+    if not news or news["status"] != "missing":
+        return overview
+    from src.services.analysis_context_builder import _build_data_quality
+
+    updated = dict(news, status="available", source=_safe_text(source) or "Agent", missing_reasons=[])
+    blocks = [updated if b is news else b for b in overview["blocks"]]
+    counts = overview["counts"].copy()
+    counts["missing"] -= 1
+    counts["available"] += 1
+    quality = _build_data_quality(
+        {b["key"]: AnalysisContextBlock(status=b["status"]) for b in blocks},
+        warnings=overview["warnings"],
+    )
+    return {
+        **overview,
+        "blocks": blocks,
+        "counts": counts,
+        "metadata": {**overview["metadata"], "news_result_count": count},
+        "data_quality": _sanitize_data_quality(quality.model_dump()),
+    }
+
+
+def extract_analysis_context_pack_overview(context_snapshot: Any, raw_result: Any = None) -> Optional[Dict[str, Any]]:
     """Extract the persisted public overview from a context snapshot."""
     snapshot = _as_mapping(context_snapshot)
     if not snapshot:
@@ -100,7 +127,17 @@ def extract_analysis_context_pack_overview(context_snapshot: Any) -> Optional[Di
     overview = snapshot.get(ANALYSIS_CONTEXT_PACK_OVERVIEW_KEY)
     if not isinstance(overview, Mapping):
         return None
-    return _sanitize_persisted_overview(overview)
+    public = _sanitize_persisted_overview(overview)
+    raw = _as_mapping(raw_result) or {}
+    items = raw.get("agent_news_items")
+    if (isinstance(items, list) and raw.get("news_evidence_present") is True
+            and (_safe_int(raw.get("news_result_count")) or 0) > 0):
+        # Older reports persisted the deduplicated items separately from the initial pack.
+        count = sum(1 for item in items if isinstance(item, Mapping) and any(
+            isinstance(item.get(field), str) and item[field].strip() for field in ("url", "title")
+        ))
+        return with_agent_news(public, count)
+    return public
 
 
 def sanitize_context_snapshot_for_api(context_snapshot: Any) -> Any:

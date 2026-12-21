@@ -44,6 +44,11 @@ from src.core.trading_calendar import MarketPhase, build_market_phase_context, g
 
 _DAILY_FEATURE_DEFAULTS = {
     "daily_data_points": pd.NA,
+    "relative_strength": pd.NA,
+    "multi_momentum": pd.NA,
+    "change_5d": pd.NA,
+    "change_20d": pd.NA,
+    "strict_ma_bullish": pd.NA,
     "change_60d": pd.NA,
     "ma5": pd.NA,
     "ma20": pd.NA,
@@ -179,7 +184,7 @@ def enrich_daily_features(
             if isinstance(source_health, dict):
                 daily_source_health.update(source_health)
         for key, value in features.items():
-            result.at[idx, key] = value
+            result.loc[idx, key] = value
 
     result.attrs["daily_errors"] = daily_errors
     result.attrs["daily_success_count"] = success_count
@@ -1084,6 +1089,14 @@ def _to_tencent_code(code: str) -> str:
     return f"sz{raw}"
 
 
+def with_relative_strength(pool: pd.DataFrame) -> pd.DataFrame:
+    """Rank valid 20-session returns once, before applying any trend gates."""
+    pool = pool.copy()
+    returns = pd.to_numeric(pool["change_20d"], errors="coerce").where(pool["multi_momentum"].notna())
+    pool["relative_strength"] = returns.rank(method="average", pct=True) * 100
+    return pool
+
+
 def compute_daily_features(hist: pd.DataFrame) -> dict[str, object]:
     """Compute compact trend/reversal features from a daily K-line DataFrame."""
     df = _normalize_daily_history(hist)
@@ -1108,6 +1121,13 @@ def compute_daily_features(hist: pd.DataFrame) -> dict[str, object]:
     base_close = float(close.iloc[lookback_idx])
     change_60d = (last_close / base_close - 1.0) * 100 if base_close > 0 else None
 
+    # Keep legacy short-history behaviour for other strategies only.
+    momentum = change_5d = change_20d = None
+    if len(close) >= 61 and close.iloc[-61:].gt(0).all() and change_60d is not None:
+        change_5d = (last_close / float(close.iloc[-6]) - 1) * 100
+        change_20d = (last_close / float(close.iloc[-21]) - 1) * 100
+        momentum = 0.2 * change_5d + 0.4 * change_20d + 0.4 * change_60d
+
     macd_status = _compute_macd_status(close)
     rsi_value = _compute_rsi(close)
     rsi_status = _classify_rsi(rsi_value)
@@ -1128,6 +1148,10 @@ def compute_daily_features(hist: pd.DataFrame) -> dict[str, object]:
         "ma5": last_ma5,
         "ma20": last_ma20,
         "ma60": last_ma60,
+        "strict_ma_bullish": bool(ma_bullish and last_ma5 > last_ma20 > last_ma60),
+        "change_5d": None if momentum is None else round(change_5d, 4),
+        "change_20d": None if momentum is None else round(change_20d, 4),
+        "multi_momentum": None if momentum is None else round(momentum, 4),
         "ma_bullish": ma_bullish,
         "price_above_ma20": price_above_ma20,
         "macd_status": macd_status,

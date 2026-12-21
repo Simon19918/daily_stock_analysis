@@ -107,6 +107,51 @@ def test_rate_limit_response_does_not_trip_permission_circuit_breaker() -> None:
     assert not fetcher.is_api_denied("daily")
 
 
+def test_chip_denial_uses_aligned_daily_turnover_and_rejects_bad_inputs():
+    with patch("data_provider.tushare_fetcher.get_config", return_value=SimpleNamespace(tushare_token="test")):
+        fetcher = TushareFetcher()
+    dates = pd.bdate_range(end="2026-03-20", periods=210).strftime("%Y%m%d")
+    daily = pd.DataFrame(dict(ts_code="600519.SH", trade_date=dates, open=10, close=10, low=9, high=11))
+    basic = daily[["ts_code", "trade_date"]].assign(turnover_rate=2.0)
+    api = MagicMock()
+    fetcher._api = api
+    api.cyq_chips.side_effect = TusharePermissionError("cyq_chips", "permission denied")
+    api.daily.return_value = daily.iloc[::-1]
+    api.daily_basic.return_value = basic
+    with patch.object(fetcher, "get_trade_time", return_value=dates[-1]):
+        chip = fetcher.get_chip_distribution("600519")
+        assert chip is not None and chip.source == "tushare_local_estimate"
+        assert chip.date == "2026-03-20"
+        assert chip.avg_cost == pytest.approx(10, abs=0.01)
+        assert chip.profit_ratio == pytest.approx(0.5)
+        assert chip.cost_90_low < chip.cost_70_low < chip.avg_cost < chip.cost_70_high < chip.cost_90_high
+        assert 0 < chip.concentration_70 < chip.concentration_90 < 1
+        for invalid in (basic.iloc[:-1], basic.assign(turnover_rate=float("nan")),
+                        basic.assign(turnover_rate=0), basic.assign(trade_date=dates[-1]),
+                        basic.assign(ts_code="000001.SZ")):
+            api.daily_basic.return_value = invalid
+            assert fetcher.get_chip_distribution("600519") is None
+        # A complete turnover on the final day replaces all older positions.
+        final = basic.copy()
+        final.loc[209, "turnover_rate"] = 100.0
+        latest = daily.copy()
+        latest.loc[209, ["open", "close", "low", "high"]] = 12.0
+        api.daily_basic.return_value = final
+        api.daily.return_value = latest.iloc[::-1]
+        chip = fetcher.get_chip_distribution("600519")
+        assert chip.avg_cost == 12 and chip.profit_ratio == 1
+        assert chip.concentration_90 == 0
+        stale = basic.assign(trade_date=pd.bdate_range(end="2026-03-19", periods=210).strftime("%Y%m%d"))
+        api.daily_basic.return_value = stale
+        assert fetcher.get_chip_distribution("600519") is None
+        api.daily_basic.return_value = basic
+        api.daily.return_value = daily.assign(low=12)
+        assert fetcher.get_chip_distribution("600519") is None
+        api.daily.return_value = daily.assign(open=10, close=10, low=10, high=10)
+        assert fetcher.get_chip_distribution("600519").profit_ratio == 1
+        api.cyq_chips.assert_called_once()
+
+
 def test_high_point_cyq_chips_denial_skips_subsequent_stocks_while_keeping_daily_active() -> None:
     """A 120-point token lacks 5000-point cyq_chips but retains daily K-line access."""
     config = SimpleNamespace(tushare_token="token-120pts")
@@ -125,7 +170,7 @@ def test_high_point_cyq_chips_denial_skips_subsequent_stocks_while_keeping_daily
                     },
                 }
             )
-        if api_name == "cyq_chips":
+        if api_name in ("cyq_chips", "daily_basic"):
             return _http_json_response(
                 {
                     "code": 40203,
@@ -161,7 +206,8 @@ def test_high_point_cyq_chips_denial_skips_subsequent_stocks_while_keeping_daily
         assert fetcher.get_chip_distribution("600519") is None
         calls_after_first_stock = post_mock.call_count
         rate_count_after_first = fetcher._call_count
-        assert calls_after_first_stock == 2  # trade_cal + cyq_chips
+        assert calls_after_first_stock == 3  # trade_cal + cyq_chips + daily_basic
+        assert fetcher.is_api_denied("daily_basic")
         assert fetcher.is_api_denied("cyq_chips")
 
         # Subsequent stocks skip cyq_chips in 0 HTTP calls and 0 rate-limit increments!

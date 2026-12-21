@@ -16,7 +16,7 @@ import pandas as pd
 from src.services.screening.config import Config, screening_runtime_env
 from src.services.screening.candidate_context import collect_candidate_context
 from src.services.screening.context import build_llm_context
-from src.services.screening.daily import enrich_daily_features
+from src.services.screening.daily import enrich_daily_features, with_relative_strength
 from src.services.screening.dsa_provider import apply_dsa_provider_context
 from src.services.screening.filter import (
     apply_hard_filters,
@@ -37,7 +37,7 @@ from src.services.screening.normalize import (
 )
 from src.services.screening.post_analysis import normalize_post_analyzers, run_post_analyzers
 from src.services.screening.ranker import rank_candidates_with_metadata
-from src.services.screening.risk import apply_portfolio_overlay, apply_risk_overlay
+from src.services.screening.risk import _portfolio_bucket, apply_portfolio_overlay, apply_risk_overlay, position_weight
 from src.services.screening.scorer import (
     compute_screen_scores,
     factor_score_columns,
@@ -45,7 +45,7 @@ from src.services.screening.scorer import (
 )
 from src.services.screening.selection_variant import apply_seeded_selection_variant
 from src.services.screening.snapshot import fetch_snapshot_with_fallback
-from src.services.screening.strategy import load_all_strategies
+from src.services.screening.strategy import daily_scoring_fields, load_all_strategies
 
 logger = logging.getLogger(__name__)
 
@@ -200,9 +200,17 @@ def _screen_with_config(
         post_analysis_max_picks
         or deep_analysis_max_picks
     )
-    daily_needed = requires_daily_features(screening.hard_filters)
+    scoring_fields = daily_scoring_fields(screening)
+    daily_needed = bool(scoring_fields) or requires_daily_features(screening.hard_filters)
     daily_requested = config.daily_enrich_enabled if daily_enrich is None else daily_enrich
     daily_limit = daily_enrich_max_candidates or config.daily_enrich_max_candidates
+    pool_size = int(screening.portfolio_profile.get("research_pool_size", 0)) if market == "cn" else 0
+    diversify = bool(pool_size and config.portfolio_diversity_enabled)
+    if pool_size and daily_enrich is None and "DAILY_ENRICH_ENABLED" not in (config.runtime_env or {}):
+        daily_requested = True
+    if pool_size:
+        daily_limit = min(daily_limit, max(pool_size, output_count))
+        degradation.append(f"Ranking output token limit: {config.llm_max_tokens}")
     snapshot_filters = without_daily_filters(screening.hard_filters) if daily_needed else screening.hard_filters
 
     # 2. Fetch snapshot
@@ -236,6 +244,9 @@ def _screen_with_config(
             provider_cache_ttl_hours=config.industry_provider_cache_ttl_hours,
         )
         degradation.extend(f"Industry/concepts enrichment: {item}" for item in industry_notes)
+    if pool_size and "trade_date" in snapshot_df:
+        dates = snapshot_df["trade_date"].dropna().astype(str).unique()
+        degradation.append("Snapshot trade date: " + ", ".join(sorted(dates)[:3]))
     snapshot_count = len(snapshot_df)
     snapshot_source = str(snapshot_df.attrs.get("snapshot_source", ""))
     source_errors = [str(item) for item in snapshot_df.attrs.get("source_errors", [])]
@@ -288,10 +299,24 @@ def _screen_with_config(
 
     daily_enriched = False
     daily_enrich_count = 0
+    heat_loader = (context or {}).get("screening_heat")
+    if pool_size and callable(heat_loader):
+        heat, note = heat_loader()
+        degradation.append(note)
+        if heat:
+            df = df.copy()
+            scores = df["code"].astype(str).str.zfill(6).map(heat)
+            df["board_heat_score"] = scores.fillna(df["board_heat_score"]) if "board_heat_score" in df else scores
+            degradation.append(f"Hotspot membership: {scores.notna().sum()} of {len(df)} filtered stocks")
     if daily_needed or daily_requested:
         provisional = _sort_screened_candidates(compute_screen_scores(df, screening), screening)
         enrich_count = min(daily_limit, len(provisional))
-        daily_candidates = provisional.head(enrich_count)
+        daily_candidates = (
+            _sector_pool(provisional, enrich_count, screening.portfolio_profile)
+            if diversify else provisional.head(enrich_count)
+        ).copy()
+        if pool_size:
+            daily_candidates["_universe_value"] = daily_candidates["factor_value_score"]
         try:
             enriched = enrich_daily_features(
                 daily_candidates,
@@ -335,7 +360,23 @@ def _screen_with_config(
                 sample = " | ".join(daily_errors[:5])
                 suffix = f" | +{len(daily_errors) - 5} more" if len(daily_errors) > 5 else ""
                 degradation.append(f"Daily K-line enrichment row errors: {sample}{suffix}")
+            if pool_size:
+                invalid = enriched["daily_quality_flags"].fillna("").str.contains(
+                    "fetch_failed|stale_cache|invalid_ohlc|non_positive_price"
+                ) | enriched["change_60d"].isna() | enriched["signal_score"].isna()
+                if invalid.any():
+                    degradation.append(f"Excluded {int(invalid.sum())} candidates with incomplete daily data")
+                    enriched = enriched.loc[~invalid]
             if daily_needed:
+                if not enriched.empty and (
+                    screening.hard_filters.relative_strength_min is not None or "relative_strength" in scoring_fields
+                ):
+                    enriched = with_relative_strength(enriched)
+                if "relative_strength" in scoring_fields and not enriched.empty:
+                    missing = enriched["relative_strength"].isna()
+                    if missing.any():
+                        degradation.append(f"Excluded {int(missing.sum())} candidates without complete trend windows")
+                        enriched = enriched.loc[~missing]
                 if explain_filters:
                     daily_waterfall = hard_filter_waterfall(enriched, screening.hard_filters)
                     if daily_waterfall:
@@ -358,7 +399,7 @@ def _screen_with_config(
             else:
                 df = enriched
         except Exception as exc:
-            if daily_needed:
+            if daily_needed or pool_size:
                 raise RuntimeError(
                     "Daily K-line enrichment is required by this strategy but failed: "
                     f"{exc}"
@@ -395,7 +436,11 @@ def _screen_with_config(
         config.llm_max_candidates,
         len(df),
     )
-    df_top = df.head(top_k)
+    df_top = _sector_pool(df, top_k, screening.portfolio_profile) if diversify else df.head(top_k)
+    if pool_size:
+        degradation.append("Pre-rank shortlist: " + ", ".join(
+            f"{row.code}:{getattr(row, 'industry', '')}" for row in df_top.itertuples()
+        ))
 
     # 6. Build Pick list
     picks = _df_to_picks(df_top)
@@ -589,6 +634,14 @@ def _screen_with_config(
         analyzer_names=analyzer_names,
     )
     picks = selection_variant.picks
+    budget = screening.portfolio_profile.get("volatility_budget_pct")
+    if budget:
+        for pick in picks:
+            pick.target_weight = position_weight(pick.volatility_20d_pct, budget, output_count)
+            if pick.target_weight == 0:
+                degradation.append(f"Missing or invalid volatility for {pick.code}, slot held in cash")
+        exposure = sum(pick.target_weight for pick in picks)
+        degradation.append(f"Volatility budget {budget:g}%, target exposure {exposure:.2%}, cash {1-exposure:.2%}")
     _emit_progress(progress_callback, 88, "选股核心流程完成")
 
     return ScreenResult(
@@ -679,6 +732,12 @@ def _df_to_picks(df: pd.DataFrame) -> list[Pick]:
             board_heat_observations=_safe_int(row.get("board_heat_observations")),
             board_heat_state=_safe_text(row.get("board_heat_state")),
             board_heat_summary=_safe_text(row.get("board_heat_summary")),
+            trend_score=_safe_float(row.get("trend_score")),
+            relative_strength=_safe_float(row.get("relative_strength")),
+            multi_momentum=_safe_float(row.get("multi_momentum")),
+            change_5d=_safe_float(row.get("change_5d")),
+            change_20d=_safe_float(row.get("change_20d")),
+            strict_ma_bullish=_safe_bool(row.get("strict_ma_bullish")),
             change_60d=_safe_float(row.get("change_60d")),
             signal_score=_safe_float(row.get("signal_score")),
             ma_bullish=_safe_bool(row.get("ma_bullish")),
@@ -700,6 +759,20 @@ def _df_to_picks(df: pd.DataFrame) -> list[Pick]:
             factor_scores=factor_scores,
         ))
     return picks
+
+
+def _sector_pool(rows: pd.DataFrame, limit: int, profile: dict) -> pd.DataFrame:
+    """Reserve space for six sector buckets, then backfill in original score order."""
+    if len(rows) <= limit or "industry" not in rows:
+        return rows.head(limit)
+    buckets = rows["industry"].fillna("").map(
+        lambda sector: _portfolio_bucket(str(sector).strip(), buckets=profile.get("buckets"))
+    )
+    eligible = buckets.groupby(buckets).cumcount() < max(1, limit // 6)
+    selected = rows[eligible].head(limit)
+    if len(selected) < limit:
+        selected = pd.concat([selected, rows[~eligible].head(limit - len(selected))])
+    return rows.loc[rows.index.isin(selected.index)]
 
 
 def _sort_screened_candidates(df: pd.DataFrame, screening=None) -> pd.DataFrame:

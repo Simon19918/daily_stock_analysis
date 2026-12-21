@@ -141,7 +141,7 @@ describe('AnalysisContextSummary', () => {
     expect(screen.getByText('行情')).toBeInTheDocument();
     expect(screen.getByText('来源: mock_quote')).toBeVisible();
     expect(screen.getByText('告警:')).toBeInTheDocument();
-    expect(screen.getByText(/intraday_realtime_overlay/)).toBeInTheDocument();
+    expect(screen.getByText(/技术指标使用了实时行情估算/)).toBeInTheDocument();
     expect(screen.getByText('数据限制:')).toBeInTheDocument();
     expect(screen.getByText(/基本面：抓取失败/)).toBeInTheDocument();
     expect(screen.getByText(/news_provider_timeout/)).toBeInTheDocument();

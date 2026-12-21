@@ -240,6 +240,25 @@ def test_labels_follow_report_language_and_prompt_block_order() -> None:
     assert prompt.index("行情:") < prompt.index("技术:") < prompt.index("基本面:")
 
 
+def test_only_captured_agent_evidence_repairs_a_pre_search_snapshot() -> None:
+    original = render_analysis_context_pack_overview(_pack())
+    snapshot = {"analysis_context_pack_overview": original}
+    raw = {"news_evidence_present": True, "news_result_count": 4}
+    assert extract_analysis_context_pack_overview(snapshot, raw) == original
+    raw["agent_news_items"] = [{"title": "private", "url": "https://example.invalid"}]
+    for key, value in (("news_evidence_present", False), ("news_result_count", 0),
+                       ("agent_news_items", [])):
+        assert extract_analysis_context_pack_overview(snapshot, {**raw, key: value}) == original
+    overview = extract_analysis_context_pack_overview(snapshot, raw)
+    news = next(b for b in overview["blocks"] if b["key"] == "news")
+    assert news["status"] == "available" and news["source"] == "Agent"
+    assert news["missing_reasons"] == []
+    assert overview["counts"]["missing"] == original["counts"]["missing"] - 1
+    assert overview["metadata"]["news_result_count"] == 1
+    assert overview["data_quality"]["block_scores"]["news"] == 100
+    assert "example.invalid" not in json.dumps(overview)
+
+
 def test_extract_and_sanitize_handle_json_snapshot_strings() -> None:
     overview = render_analysis_context_pack_overview(_pack(), report_language="zh")
     snapshot = json.dumps(

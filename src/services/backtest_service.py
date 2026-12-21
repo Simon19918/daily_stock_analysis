@@ -45,6 +45,13 @@ class BacktestService:
         self.repo = BacktestRepository(self.db)
         self.stock_repo = StockRepository(self.db)
 
+    @staticmethod
+    def run_trend_calibration(periods, *, split, output, metadata, compare=False):
+        """Calibrate a screen on fresh market periods, independent of analysis history."""
+        from src.services.screening.trend_backtest import calibrate
+
+        return calibrate(periods, split=split, output=output, metadata=metadata, compare=compare)
+
     def run_backtest(
         self,
         *,

@@ -6,6 +6,20 @@
 
 ## 基本面报告期与股票范围
 
+### 可选的 QuantitativeTradingV2 本地行业数据
+
+在 DSA 本机环境中设置 `QT_SECTOR_ENV_FILE`，指向包含 `WUCAI_SQL_HOST`、`WUCAI_SQL_PORT`、`WUCAI_SQL_DB`、`WUCAI_SQL_USERNAME`、`WUCAI_SQL_PASSWORD` 的环境文件。重启后生效。建议使用仅授予下述四表 SELECT 的账号。容器需单独只读挂载连接配置并使用容器内的绝对路径。未配置时沿用外部数据源。
+
+个股基本面、大盘复盘和 Agent 共享行业榜入口，优先读取 `trade_sector_daily` 的申万二级等权涨跌幅，来源为 `qt.trade_sector_daily`。按中国市场最近已收盘交易日查询，只取当期有效目录和成分。行业缺行、重名、涨跌幅无效或行业 K 线数量与 `trade_stock_daily` 当日实际覆盖数不符时，整榜回退原数据源，不取旧日替代。
+
+每只计入的股票须有唯一的已确认日线和收盘价。唯一例外是未确认的全天停牌占位行，须成交量和成交额均为零，开高低收相同且为正，并由 Tushare `suspend_d` 同日同代码的停牌记录核实（无盘中时段或复牌冲突）。有候选时才查询一次全市场停牌表。无法核实、缺行或其他未确认日线均触发回退。数量校验不能证明上游已经重新合成，修复日线后仍需由上游更新板块指数。
+
+使用 `trade_sw_index_classify` 和 `trade_sw_index_member` 的当前有效 SW2021 归属补充所属行业，保留已有概念和同名板块。仅作当前分析，不用于历史时点归属。连接使用 MySQL 只读事务，不运行同步或建表操作。板块资金流和概念排名仍走原有接口。
+
+配置 Tushare 后，A 股个股基本面优先使用普通单股接口。当日 `daily_basic` 提供滚动市盈率、市净率和市值（万元转元），缺项沿用实时报价。最近两个已结束季度内按已披露日期筛选 `fina_indicator`、合并口径的 `income` 和 `cashflow`，不跨期拼接财报。`forecast` 和 `express` 仅在有披露时附加。分红使用 `dividend` 已实施的税前每股金额。十大股东变动取 `top10_holders` 同期十名股东各自持股变化之和（股），不代表全部机构持仓。资产负债表目前无消费字段。
+
+各接口独立计时，沿用权限熔断。主源失败或主要模块缺失时，在剩余预算内用 AkShare 补缺，保留已成功取得的字段。无 Token 时沿用原路径。个股资金流和龙虎榜优先使用 Tushare，行业资金榜和板块涨跌榜仍走原有链路，可能单独失败。数据中心展示的是来源优先级，单次实际使用情况以报告的来源链为准。
+
 AkShare 的业绩预告、快报是按 `date=YYYYMMDD` 查询的全市场表，机构持股按“年份+季度”查询；适配器依次尝试最近两个已结束季度，并在返回前筛选当前股票。表中没有目标股票或缺少代码列时继续尝试前一期，不会用其他股票的首行，也不会退回接口内置的多年以前默认日期。十大股东查询复用现有沪/深/北代码转换，明确传入带市场前缀的股票和报告期。
 
 机构推荐不代表机构持仓变化，普通股东户数也不代表十大股东持仓变化；这些不同含义的数据不会再作为对应字段的备用来源。业绩报表也不再替代业绩预告。未披露、缺数据或上游解析失败时保留局部数据和错误诊断；`partial` 本身不代表全部取数失败。此修复不改变超时预算、普通日 K 数据源优先级、API/报告字段或用户配置，也不保证上游东财返回结构始终可用。
@@ -45,7 +59,7 @@ Web/API 提供 `GET /api/v1/data/overview` 和等价别名 `GET /api/v1/data/cap
 
 首版契约只读取配置和 `DataFetcherManager` 的 fetcher 快照，不触发外部行情请求，也不返回任何原始密钥。响应分三层：
 
-- `providers`：每个 provider 的 `enabled`、`configured`、`status`、`markets`、`datasets`、精确的 `dataset_markets` 和非敏感 warning。`markets` 与 `datasets` 只是聚合索引，不能推断为笛卡尔积；例如 YFinance 可参与 A 股行情，但 A 股基本面固定走 AkShare，因此 `dataset_markets.financial.snapshot` 不包含 `cn`。Finnhub/AlphaVantage 的美股报价 handler 当前只在 Longbridge/YFinance 已返回主报价后补字段，因此不声明 `quote.realtime` 独立路由能力。
+- `providers`：每个 provider 的 `enabled`、`configured`、`status`、`markets`、`datasets`、精确的 `dataset_markets` 和非敏感 warning。`markets` 与 `datasets` 只是聚合索引，不能推断为笛卡尔积；例如 YFinance 可参与 A 股行情，但 A 股基本面优先走 Tushare，备用 AkShare，因此 `dataset_markets.financial.snapshot` 不包含 `cn`。Finnhub/AlphaVantage 的美股报价 handler 当前只在 Longbridge/YFinance 已返回主报价后补字段，因此不声明 `quote.realtime` 独立路由能力。
 - `datasets`：`quote.realtime`、`kline.daily`、`index.daily`、`market.overview`、`financial.snapshot`、`news.events`、`strategy.screening`、`alert.monitor`、`portfolio.account` 的 `status/source/fallback_from/stale/warnings`；其中 `quote.realtime`、`kline.daily`、`market.overview` 和 `financial.snapshot` 都聚合市场级 coverage，避免把单市场健康度误报成全局可用。A 股实时额外拆分 `cn` 股票优先级、`cn.index.exchange` 固定指数链和 `cn.index.csi` Efinance-only 链；美股实时拆分 `us` 个股动态优先级与 `us.index` 固定 YFinance-only 链。AkShare Tencent/Sina/EM、AkShare HK 双子源、Efinance 股票/指数子源级熔断及日线 breaker 会先于 provider-wide unknown 判定，使 overview 与运行时跳过行为一致。YFinance 的港股实时声明对应其实际 `.HK` 执行路径；未配置 OpenD 时 HK priority 与运行时一致地跳过 Futu；美股个股实时也按当前请求可用性跳过处于连接冷却的 Longbridge，使 YFinance 成为实际主源而不是伪 fallback。PyTDX 不声明未接入统一 route 的实时能力，YFinance 指数日线只声明实际可执行的 CN/US route。任何按运行时顺序尝试的数据集在首个优先源尚未探测且没有更具体的 open breaker 证据时保持 `unknown`，不会越过它宣称后续源已被选中。`alert.monitor` 只有在开关启用且当前 API 进程的 scheduler 已实际注册并运行 `agent_event_monitor` 时才为 `ok`；开关关闭返回 `agent_event_monitor_disabled`，scheduler 未运行则返回 `agent_event_monitor_not_running`。
 - `priorities`：`cn.realtime`、`hk.realtime`、`us.realtime`、`daily.generic`、`cn.index.daily`、`market.overview`、`screening.snapshot`、`news.events` 的当前 source order；`daily.generic` 与运行时一样先排除当前请求不可用或处于连接冷却的 fetcher，不把已跳过的数据源记录成 fallback。
 - `index.daily` 额外区分 `cn.exchange`、`cn.csi` 与 `us` coverage：沪深交易所指数使用 Tencent、AkShare、TickFlow、YFinance 固定多源链，CSI 指数按运行时契约只认 AkShare，美股指数只声明当前能够接收指数 symbol 的 YFinance；Finnhub 当前 fetcher 会拒绝指数 symbol，因此不作为伪 fallback。Tushare 不声明指数日线能力。CN/HK realtime 都只接受对应运行时实际有 handler 的 source token，Tushare realtime 能力仅声明 A 股。
@@ -119,6 +133,8 @@ flowchart LR
 ```
 
 当前日线源熔断策略为连续失败 3 次后短期冷却约 5 分钟。它的目的不是永久禁用数据源，而是避免一个短时间不可用的源拖慢整批分析。
+
+A 股筹码优先使用 Tushare 的 `cyq_chips`。该接口无权限、处于权限冷却期或返回空表时，使用 `daily` 不复权日线与 `daily_basic.turnover_rate` 按 AkShare 的三角分布算法在本地估算，来源标记为 `tushare_local_estimate`。沿用北京时间 19 点的交易日切换规则，要求最近 400 个自然日内有 210 条逐日对齐的有效记录，且末日为目标交易日。成本中位数和获利比例为模型估算值，不能视作真实持仓。输入不完整时继续尝试其他筹码数据源。
 
 对于需要按积分档位授权的 Tushare Pro（及 `TUSHARE_HTTP_URL` 兼容网关），系统额外提供**按接口（`api_name`）粒度的权限熔断跳过**：当某个高门槛接口（如 `cyq_chips`、`moneyflow_ind_ths`、`daily_basic`、`hk_daily` 等）返回 `40203` 或“没有访问该接口的权限 / 积分不足”时，不再重试且在当前 Token 作用域内自动冷却跳过该接口（默认 6 小时，更换 Token 立即刷新），后续股票不消耗每分钟配额直接回退备用源，同时保留同一 Token 下已有权限接口（如 `daily`、`trade_cal`、`stock_basic`）正常使用；“每分钟/每天最多访问”频次限流仍按配额限流处理，不会被误判为无权限。
 
@@ -241,9 +257,17 @@ LONGBRIDGE_ACCESS_TOKEN=your_access_token
 新记录会把该三态值随分析结果持久化，保证实时报告和历史报告一致。旧记录若没有保存
 `news_result_count`，其新闻检索状态只能视为未知，历史展示保持原样，不会倒推为“未配置搜索渠道”。
 
+## 龙虎榜上榜统计
+
+统计窗口为北京时间最近 20 个自然日（含当天），15:00 前只查至昨日。A 股个股优先按交易日读取 [Tushare top_list](https://tushare.pro/document/2?doc_id=106) 全市场明细，同一股票同日多个原因只算一个上榜日。同一取数实例复用有效日榜 5 分钟。龙虎榜与其他基本面请求并行，共用原阶段时限。
+
+无 Token、无权限、超时、缺交易日历或任一日榜无效时，改用 AkShare `stock_lhb_detail_em` 查询整个窗口，能取得本地交易日历时检查日期覆盖。两源均失败时标记 `failed`，不输出未上榜结论。有效明细中没有目标股票时返回 0 次。月度汇总和机构买卖统计不用于推算上榜天数。
+
 ## 资金流数据边界
 
-个股资金流通过 AkShare `stock_individual_fund_flow` 显式传入股票代码和沪深北市场，按有效日期选择最新交易日，读取 `主力净流入-净额`（元）。不把净占比、排名、默认股票或其他股票的数据当成目标股票的资金流。当前日线接口不提供 5 日 / 10 日累计金额，这两个字段保持缺失。
+配置 Tushare 的 A 股个股优先请求 [moneyflow](https://tushare.pro/document/2?doc_id=170)。按大单和特大单买入金额之和减去两类卖出金额之和，从万元换算为元。北京时间 15:00 前取上一交易日，收盘后取当日，休市日取最近交易日。分析提示和 Agent 的 `trade_date` 标明所用交易日。5 日、10 日累计均含该日，按交易日历逐日核对。缺行、重复、非有限值或负的买卖金额使相关窗口留空。最新一日无有效记录、无权限或超时时，按剩余时间回退。个股取数成功后单独查询行业资金榜，行业接口异常只记录诊断，不丢弃个股数据。
+
+备用个股资金流通过 AkShare `stock_individual_fund_flow` 显式传入股票代码和沪深北市场，按有效日期选择最新交易日，读取 `主力净流入-净额`（元）。不把净占比、排名、默认股票或其他股票的数据当成目标股票的资金流。该 AkShare 接口不提供 5 日 / 10 日累计金额，这两个字段保持缺失。
 
 行业排名只读取 `stock_sector_fund_flow_rank` 的 `今日主力净流入-净额`，不降级到某个行业的个股明细表。行业金额中的缺失值及正负无穷值被过滤，零值和负值保留；全部金额无效时返回空排名，仍保留已取得的个股金额及来源链。个股源失败时仍可返回行业排名；没有有效日期或有限金额时不标记个股资金流成功。上述边界遵循 [AkShare 官方接口契约](https://akshare.akfamily.xyz/data/stock/stock.html)。本节为中文专题说明，没有对应英文文档。
 

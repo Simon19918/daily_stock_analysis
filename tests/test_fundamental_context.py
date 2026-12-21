@@ -11,7 +11,10 @@ from threading import BoundedSemaphore, Event
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from datetime import date, datetime
+
 import numpy as np
+import pandas as pd
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
@@ -40,6 +43,294 @@ class _DummyBoardFetcher:
 
 
 class TestFundamentalContext(unittest.TestCase):
+    def test_local_industry_keeps_concepts_and_survives_external_failure(self):
+        from data_provider.qt_sector import QtSectorReader
+
+        network = _DummyBoardFetcher("network", 1, [{"name": "LED", "code": "BK1"}])
+        manager = DataFetcherManager(fetchers=[network])
+        manager._qt_sectors = QtSectorReader("unused")
+        with patch.object(manager._qt_sectors, "_read", return_value=[("801115.SI", "照明设备Ⅱ")]) as read:
+            rows = manager.get_belong_boards("000541.SZ")
+            self.assertEqual([r["name"] for r in rows], ["LED", "照明设备Ⅱ"])
+            self.assertIn("000541.SZ", read.call_args.args[1])
+            network._boards = []
+            self.assertEqual(manager.get_belong_boards("000541")[0]["code"], "801115.SI")
+            read.return_value = []
+            self.assertEqual(manager.get_belong_boards("000541"), [])
+
+    def test_local_sector_priority_and_unconfirmed_fallback(self):
+        from data_provider.qt_sector import QtSectorReader
+
+        fallback = _DummyFetcher("network", 1, ([{"name": "external"}], [{"name": "other"}]))
+        manager = DataFetcherManager(fetchers=[fallback])
+        manager._qt_sectors = QtSectorReader("unused")
+        rows = [("照明设备Ⅱ", 1.7399, 12, 12, 12, None), ("银行", -1, 42, 42, 42, None)]
+        with patch.object(manager._qt_sectors, "_read", return_value=rows) as query:
+            ctx = manager.get_board_context("000541.SZ", budget_seconds=2)
+            self.assertEqual(ctx["source_chain"][0]["provider"], "qt.trade_sector_daily")
+            self.assertEqual(ctx["data"]["top"][0]["change_pct"], 1.7399)
+            self.assertEqual(ctx["data"]["bottom"][0]["name"], "银行")
+            self.assertEqual(len(query.call_args.args[1]), 2)
+            for invalid in ([], [("照明设备Ⅱ", 1.7399, 12, 3, 3, None)], [("银行", None, 42, 42, 42, None)]):
+                query.return_value = invalid
+                self.assertEqual(manager.get_sector_rankings(1)[0][0]["name"], "external")
+            query.side_effect = OSError("private_detail")
+            ctx = manager.get_board_context("000541", budget_seconds=2)
+            self.assertEqual(ctx["data"]["top"][0]["name"], "external")
+            self.assertNotIn("private_detail", str(ctx))
+
+    def test_local_sector_requires_verified_full_day_suspensions(self):
+        from data_provider.qt_sector import QtSectorReader
+        from data_provider.tushare_fetcher import TushareFetcher
+
+        fallback = _DummyFetcher("network", 1, ([{"name": "external"}], [{"name": "other"}]))
+        manager = DataFetcherManager(fetchers=[fallback])
+        provider = TushareFetcher.__new__(TushareFetcher)
+        manager._qt_sectors = QtSectorReader("unused", provider)
+        rows = [("A", 1, 12, 12, 11, "600001.SH"), ("B", -1, 8, 8, 7, "000002.SZ")]
+        events = pd.DataFrame({
+            "ts_code": ["600001.SH", "000002.SZ"], "trade_date": ["20260601"] * 2,
+            "suspend_type": ["S", "S"], "suspend_timing": [None, None],
+        })
+        with patch("data_provider.qt_sector.get_effective_trading_date", return_value=date(2026, 6, 1)), \
+                patch.object(manager._qt_sectors, "_read", return_value=rows) as query, \
+                patch.object(provider, "_invoke_pro_api", return_value=events) as api:
+            self.assertEqual(manager.get_sector_rankings(1)[0][0]["name"], "A")
+            self.assertEqual(api.call_count, 1)
+            self.assertEqual(api.call_args.args[0], "suspend_d")
+            self.assertEqual(api.call_args.kwargs["trade_date"], "20260601")
+            for invalid in (events.iloc[:1], events.assign(trade_date="20260529"),
+                            events.assign(suspend_type="R"), events.assign(suspend_timing="09:30-10:00")):
+                api.return_value = invalid
+                self.assertEqual(manager.get_sector_rankings(1)[0][0]["name"], "external")
+            api.return_value = events
+            for bad in [(12, 11, 10, "600001.SH"), (12, 12, 10, "600001.SH"), (12, 12, 11, None)]:
+                query.return_value = [("A", 1, *bad)]
+                self.assertEqual(manager.get_sector_rankings(1)[0][0]["name"], "external")
+            query.return_value = rows
+            api.side_effect = TimeoutError()
+            self.assertEqual(manager.get_sector_rankings(1)[0][0]["name"], "external")
+
+    def test_local_sector_sql_requires_a_unique_flat_zero_turnover_bar(self):
+        import sqlite3
+        from contextlib import closing
+        from data_provider.qt_sector import QtSectorReader
+
+        reader = QtSectorReader("unused", SimpleNamespace(get_full_day_suspensions=lambda day: {"A"}))
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.executescript("""
+                CREATE TABLE trade_sw_index_member AS
+                    SELECT 'A' ts_code, 'L' l2_code, 'SW2021' src, 1 is_active;
+                CREATE TABLE trade_sw_index_classify AS
+                    SELECT 'L' index_code, 'X' industry_name, 'L2' level, 'SW2021' src, 1 is_active;
+                CREATE TABLE trade_sector_daily AS
+                    SELECT 'X' sector_name, 2 sector_level, '2026-06-01' trade_date, 1 kline_stock_count, 0 change_pct;
+                CREATE TABLE trade_stock_daily AS
+                    SELECT 'A' stock_code, '2026-06-01' trade_date, 0 is_final, 0 volume, 0 amount,
+                           5 open_price, 5 high_price, 5 low_price, 5 close_price;
+            """)
+
+            def read(sql, params):
+                return db.execute(sql.replace("%s", "?"), tuple(day.isoformat() for day in params)).fetchall()
+
+            with patch.object(reader, "_read", side_effect=read), \
+                    patch("data_provider.qt_sector.get_effective_trading_date", return_value=date(2026, 6, 1)):
+                self.assertEqual(reader.get_sector_rankings()[0][0]["name"], "X")
+                for sql in ("UPDATE trade_stock_daily SET volume=1", "UPDATE trade_stock_daily SET amount=1",
+                            "UPDATE trade_stock_daily SET high_price=6", "DELETE FROM trade_stock_daily",
+                            "INSERT INTO trade_stock_daily SELECT * FROM trade_stock_daily"):
+                    with self.subTest(sql=sql):
+                        db.execute(sql)
+                        with self.assertRaises(ValueError):
+                            reader.get_sector_rankings()
+                        db.rollback()
+
+    def test_local_sector_read_only_and_cleanup(self):
+        from data_provider.qt_sector import QtSectorReader
+
+        with patch("data_provider.qt_sector.dotenv_values", return_value={
+            "WUCAI_SQL_HOST": "localhost", "WUCAI_SQL_PORT": "3306", "WUCAI_SQL_DB": "fixture",
+            "WUCAI_SQL_USERNAME": "reader", "WUCAI_SQL_PASSWORD": "fixture",
+        }), patch("pymysql.connect") as connect:
+            conn = connect.return_value
+            cursor = conn.cursor.return_value.__enter__.return_value
+            cursor.fetchall.side_effect = OSError("failure")
+            with self.assertRaises(OSError):
+                QtSectorReader("unused")._read("SELECT 1", ())
+            self.assertEqual(cursor.execute.call_args_list[0].args[0], "START TRANSACTION READ ONLY")
+            conn.rollback.assert_called_once()
+            conn.close.assert_called_once()
+
+    def test_dragon_tiger_daily_priority_cache_and_fallback(self):
+        from data_provider.tushare_fetcher import TushareFetcher
+
+        cfg = SimpleNamespace(tushare_token="test", fundamental_retry_max=1)
+        with patch.object(TushareFetcher, "_init_api"), patch.object(TushareFetcher, "_determine_priority", return_value=1):
+            fetcher = TushareFetcher()
+        fetcher._api = object()
+        manager = DataFetcherManager(fetchers=[fetcher])
+        days = ["20261221", "20261218", "20261217", "20261201"]
+        def daily(api, trade_date, fields):
+            self.assertEqual(api, "top_list")
+            codes = ["000541.SZ", "000541.SZ"] if trade_date != "20261218" else ["600519.SH"]
+            return pd.DataFrame({"trade_date": trade_date, "ts_code": codes})
+
+        with patch("src.config.get_config", return_value=cfg), \
+                patch.object(fetcher, "_get_china_now", return_value=datetime(2026, 12, 21, 20)), \
+                patch.object(fetcher, "_get_trade_dates", return_value=days), \
+                patch.object(fetcher, "_invoke_pro_api", side_effect=daily) as pro, \
+                patch.object(manager._fundamental_adapter, "get_dragon_tiger_flag") as backup:
+            def read(code="000541.SZ"):
+                return manager.get_dragon_tiger_context(code, budget_seconds=3)
+            first = read()
+            self.assertEqual(first["source_chain"][0]["provider"], "tushare.top_list")
+            self.assertEqual(first["data"], {"is_on_list": True, "recent_count": 2, "latest_date": "2026-12-21"})
+            self.assertEqual(read("600519")["data"]["recent_count"], 1)
+            self.assertFalse(read("300750")["data"]["is_on_list"])
+            self.assertEqual(pro.call_count, 3)
+            backup.assert_not_called()
+
+            days.append("20261216")
+            pro.side_effect = None
+            pro.return_value = pd.DataFrame()
+            backup.return_value = {"status": "ok", "is_on_list": True, "recent_count": 1,
+                                   "latest_date": "2026-12-18", "source_chain": ["dragon_tiger:stock_lhb_detail_em"]}
+            recovered = read()
+            self.assertEqual(recovered["data"]["recent_count"], 1)
+            self.assertEqual(recovered["source_chain"][0]["provider"], "dragon_tiger:stock_lhb_detail_em")
+            self.assertTrue(recovered["errors"])
+            pro.side_effect = RuntimeError("积分不足 private_detail")
+            backup.return_value = {"status": "failed", "errors": ["unavailable"]}
+            failed = read()
+            self.assertEqual(failed["status"], "failed")
+            self.assertEqual(failed["data"], {})
+            self.assertNotIn("private_detail", str(failed))
+
+    def test_tushare_stock_flow_preserves_windows_and_falls_back_on_invalid_latest(self):
+        from data_provider.tushare_fetcher import TushareFetcher
+
+        fetcher = TushareFetcher.__new__(TushareFetcher)
+        fetcher._api = object()
+        manager = DataFetcherManager(fetchers=[fetcher])
+        dates = pd.bdate_range(end="2026-12-21", periods=11).strftime("%Y%m%d").tolist()[::-1]
+        rows = [dict(ts_code="000541.SZ", trade_date=day, buy_lg_amount=i,
+                     sell_lg_amount=2, buy_elg_amount=1.25, sell_elg_amount=0.25,
+                     net_mf_amount=9999) for i, day in enumerate(dates)]
+        cfg = SimpleNamespace(tushare_token="test", fundamental_retry_max=1)
+        backup = {"stock_flow": {"main_net_inflow": 7}, "source_chain": ["backup"]}
+        with patch("src.config.get_config", return_value=cfg), \
+                patch.object(fetcher, "_get_china_now", return_value=datetime(2026, 12, 21, 19)) as clock, \
+                patch.object(fetcher, "_get_trade_dates", return_value=dates), \
+                patch.object(fetcher, "_invoke_pro_api", side_effect=lambda *a, **kw: pd.DataFrame(rows[::-1])) as pro, \
+                patch.object(manager._fundamental_adapter, "get_capital_flow", return_value=backup) as fallback, \
+                patch.object(manager._fundamental_adapter, "get_sector_capital_flow", create=True,
+                             side_effect=TimeoutError("sector timeout")):
+            def read():
+                return manager.get_capital_flow_context("000541.SZ", budget_seconds=2)
+
+            ctx = read()
+            self.assertEqual(ctx["source_chain"][0]["provider"], "tushare.moneyflow")
+            self.assertEqual(ctx["data"]["stock_flow"], {
+                "trade_date": "2026-12-21", "main_net_inflow": -10000,
+                "inflow_5d": 50000, "inflow_10d": 350000,
+            })
+            self.assertEqual(pro.call_args.args[0], "moneyflow")
+            self.assertEqual(pro.call_args.kwargs["ts_code"], "000541.SZ")
+            clock.return_value = datetime(2026, 12, 21, 10)
+            flow = read()["data"]["stock_flow"]
+            self.assertEqual(flow["trade_date"], "2026-12-18")
+            self.assertEqual(flow["main_net_inflow"], 0)
+            rows[7]["sell_elg_amount"] = np.nan
+            flow = read()["data"]["stock_flow"]
+            self.assertIsNone(flow["inflow_10d"])
+            self.assertEqual(flow["inflow_5d"], 100000)
+            rows.pop(3)
+            self.assertIsNone(read()["data"]["stock_flow"]["inflow_5d"])
+            fallback.assert_not_called()
+            rows.append(rows[1])
+            self.assertEqual(read()["data"]["stock_flow"]["main_net_inflow"], 7)
+            fallback.assert_called_once()
+            pro.side_effect = RuntimeError("积分不足 private_detail")
+            denied = read()
+            self.assertEqual(denied["data"]["stock_flow"]["main_net_inflow"], 7)
+            self.assertIn("tushare.moneyflow: permission denied", denied["errors"])
+            self.assertNotIn("private_detail", str(denied))
+
+    def test_tushare_priority_and_partial_fallback(self):
+        from data_provider.tushare_fetcher import TushareFetcher
+
+        fetcher = TushareFetcher.__new__(TushareFetcher)
+        fetcher._api = object()
+        manager = DataFetcherManager(fetchers=[fetcher])
+        cfg = SimpleNamespace(enable_fundamental_pipeline=True, tushare_token="test", fundamental_cache_ttl_seconds=0,
+                              fundamental_stage_timeout_seconds=8, fundamental_fetch_timeout_seconds=8,
+                              fundamental_retry_max=1)
+        common = dict(ts_code="000541.SZ", ann_date="20261028", end_date="20260930")
+        rows = {
+            "daily_basic": [dict(common, trade_date="20261221", pe_ttm=12, pb=1, total_mv=123, circ_mv=99)],
+            "fina_indicator": [dict(common, or_yoy=0, netprofit_yoy=-2, roe=6, grossprofit_margin=9),
+                               dict(common, ann_date="20261222", roe=100)],
+            "income": [dict(common, report_type="1", revenue=55, n_income_attr_p=3)],
+            "cashflow": [dict(common, end_date="20260630", report_type="1", n_cashflow_act=77)],
+            "dividend": [dict(common, div_proc="实施", imp_ann_date="20261101",
+                              ex_date="20261110", cash_div_tax=0.3)],
+            "forecast": [dict(common, ts_code="600000.SH", type="wrong")],
+            "top10_holders": [dict(common, holder_name=str(i), hold_change=i) for i in range(10)],
+        }
+
+        def query(api, **kwargs):
+            if api == "express":
+                raise TimeoutError()
+            return pd.DataFrame(rows.get(api, []))
+
+        backup = {"status": "partial", "growth": {"roe": 99},
+                  "earnings": {"quick_report_summary": "backup"}, "institution": {}}
+        block = {"status": "ok", "data": {}, "source_chain": [], "errors": []}
+        with patch("src.config.get_config", return_value=cfg), \
+                patch.object(manager, "_get_market_today", return_value=date(2026, 12, 21)), \
+                patch.object(fetcher, "_invoke_pro_api", side_effect=query), \
+                patch.object(manager._fundamental_adapter, "get_fundamental_bundle", return_value=backup), \
+                patch.object(manager, "get_capital_flow_context", return_value=block), \
+                patch.object(manager, "get_dragon_tiger_context", return_value=block), \
+                patch.object(manager, "get_board_context", return_value=block):
+            result = manager.get_fundamental_context("000541.SZ", realtime_quote=SimpleNamespace(price=10))
+        self.assertEqual(result["valuation"]["data"]["total_mv"], 1230000)
+        self.assertEqual(result["growth"]["data"]["roe"], 6)
+        self.assertEqual(result["growth"]["data"]["revenue_yoy"], 0)
+        earnings = result["earnings"]["data"]
+        self.assertNotIn("forecast_summary", earnings)
+        self.assertEqual(earnings["quick_report_summary"], "backup")
+        self.assertEqual(earnings["financial_report"]["revenue"], 55)
+        self.assertIsNone(earnings["financial_report"]["operating_cash_flow"])
+        self.assertEqual(earnings["dividend"]["ttm_dividend_yield_pct"], 3)
+        self.assertEqual(result["institution"]["data"]["top10_holder_change"], 45)
+
+    def test_denied_tushare_uses_quote_and_akshare_without_leaking_errors(self):
+        from data_provider.tushare_fetcher import TushareFetcher
+
+        fetcher = TushareFetcher.__new__(TushareFetcher)
+        fetcher._api = object()
+        manager = DataFetcherManager(fetchers=[fetcher])
+        cfg = SimpleNamespace(enable_fundamental_pipeline=True, tushare_token="test",
+                              fundamental_cache_ttl_seconds=0, fundamental_stage_timeout_seconds=8,
+                              fundamental_fetch_timeout_seconds=8, fundamental_retry_max=1)
+        quote = SimpleNamespace(pe_ratio=12, pb_ratio=1, total_mv=300, circ_mv=250)
+        backup = {"status": "partial", "growth": {"roe": 7}, "source_chain": ["growth:akshare"]}
+        block = {"status": "not_supported", "data": {}, "source_chain": [], "errors": []}
+        with patch("src.config.get_config", return_value=cfg), \
+                patch.object(fetcher, "_invoke_pro_api", side_effect=RuntimeError("积分不足 private_detail")), \
+                patch.object(manager._fundamental_adapter, "get_fundamental_bundle", return_value=backup), \
+                patch.object(manager, "get_capital_flow_context", return_value=block), \
+                patch.object(manager, "get_dragon_tiger_context", return_value=block), \
+                patch.object(manager, "get_board_context", return_value=block):
+            result = manager.get_fundamental_context("000541", realtime_quote=quote)
+        self.assertEqual(result["valuation"]["data"]["total_mv"], 300)
+        self.assertEqual(result["source_chain"][0]["provider"], "realtime_quote")
+        self.assertEqual(result["growth"]["data"]["roe"], 7)
+        self.assertEqual(result["growth"]["source_chain"][0]["provider"], "growth:akshare")
+        self.assertIn("tushare.daily_basic: permission denied", result["errors"])
+        self.assertNotIn("private_detail", str(result))
+
     def test_supplied_quote_is_reused_across_markets(self) -> None:
         cfg = SimpleNamespace(
             enable_fundamental_pipeline=True,

@@ -336,6 +336,16 @@ class _TushareHttpClient:
         return caller
 
 
+def _quote_date(row: pd.Series) -> Optional[str]:
+    for field in ("trade_date", "date"):
+        value = str(row.get(field, "")).strip()
+        try:
+            return date.fromisoformat(value).isoformat()
+        except ValueError:
+            continue
+    return None
+
+
 class TushareFetcher(BaseFetcher):
     """
     Tushare Pro 数据源实现
@@ -369,6 +379,9 @@ class TushareFetcher(BaseFetcher):
         self._api: Optional[object] = None  # Tushare API 实例
         self.date_list: Optional[List[str]] = None  # 交易日列表缓存（倒序，最新日期在前）
         self._date_list_end: Optional[str] = None  # 缓存对应的截止日期，用于跨日刷新
+        self._top_list_cache: Dict[str, Tuple[float, frozenset[str]]] = {}
+        self._top_list_lock = threading.Lock()
+        self._rate_limit_lock = threading.Lock()
         self._denied_apis: Dict[str, Tuple[float, str]] = {}
         self._denied_lock = threading.RLock()
         self._token_scope: Optional[Tuple[str, str]] = None
@@ -536,7 +549,8 @@ class TushareFetcher(BaseFetcher):
             )
             raise TusharePermissionError(method_name, denied_reason)
 
-        self._check_rate_limit()
+        with self._rate_limit_lock:
+            self._check_rate_limit()
         method = getattr(self._api, method_name)
         try:
             return method(**kwargs)
@@ -1063,6 +1077,7 @@ class TushareFetcher(BaseFetcher):
                     code=normalized_code,
                     name=str(row.get('name', '')),
                     source=RealtimeSource.TUSHARE,
+                    quote_date=_quote_date(row),
                     price=safe_float(row.get('price')),
                     change_pct=safe_float(row.get('pct_chg')),  # Pro 接口通常直接返回涨跌幅
                     change_amount=safe_float(row.get('change')),
@@ -1114,6 +1129,7 @@ class TushareFetcher(BaseFetcher):
                 code=normalized_code,
                 name=name,
                 source=RealtimeSource.TUSHARE,
+                quote_date=_quote_date(row),
                 price=price,
                 change_pct=round(change_pct, 2),
                 change_amount=round(change_amount, 2),
@@ -1492,6 +1508,52 @@ class TushareFetcher(BaseFetcher):
 
         return start_date
     
+    def get_full_day_suspensions(self, day: date) -> set[str]:
+        """Require a same-session suspension without intraday timing or resumption."""
+        session = day.strftime("%Y%m%d")
+        events = self._invoke_pro_api(
+            "suspend_d", trade_date=session, fields="ts_code,trade_date,suspend_type,suspend_timing",
+        )
+        if events is None or events.empty:
+            return set()
+        current = events.loc[events["trade_date"] == session]
+        full_day = current["suspend_type"].eq("S") & current["suspend_timing"].fillna("").eq("")
+        return set(current.loc[full_day, "ts_code"]) - set(current.loc[~full_day, "ts_code"])
+
+    def get_dragon_tiger_flag(self, stock_code: str, deadline: float) -> Dict[str, Any]:
+        """Load whole-market daily lists once, even for concurrent stock analyses."""
+        from src.core.stock_execution_context import raise_if_stock_cancelled
+        from .fundamental_adapter import _dragon_tiger_summary
+
+        now = self._get_china_now()
+        today = now.strftime("%Y%m%d")
+        start = (now - timedelta(days=19)).strftime("%Y%m%d")
+        sessions = {day for day in self._get_trade_dates(today)
+                    if start <= day < today or (day == today and now.hour >= 15)}
+        if not sessions:
+            raise DataFetchError("missing trading calendar")
+        symbol = self._convert_stock_code(stock_code)
+        hits = set()
+        with self._top_list_lock:
+            self._top_list_cache = {d: v for d, v in self._top_list_cache.items() if d in sessions}
+            for day in sorted(sessions, reverse=True):
+                raise_if_stock_cancelled()
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("top_list timeout")
+                cached = self._top_list_cache.get(day)
+                if not cached or cached[0] <= time.monotonic():
+                    frame = self._invoke_pro_api("top_list", trade_date=day, fields="trade_date,ts_code")
+                    if (frame is None or frame.empty or len(frame) >= 10000
+                            or not {"trade_date", "ts_code"}.issubset(frame.columns)
+                            or not frame.trade_date.astype(str).eq(day).all()
+                            or not frame.ts_code.astype(str).str.fullmatch(r"[0-9]{6}\.(SH|SZ|BJ)").all()):
+                        raise DataFetchError("incomplete top_list day")
+                    cached = (time.monotonic() + 300, frozenset(frame.ts_code))
+                    self._top_list_cache[day] = cached
+                if symbol in cached[1]:
+                    hits.add(datetime.strptime(day, "%Y%m%d").date())
+        return _dragon_tiger_summary(hits, "tushare.top_list")
+
     def get_sector_rankings(self, n: int = 5) -> Optional[Tuple[list, list]]:
         """
         获取行业板块涨跌榜 (Tushare Pro)
@@ -1579,15 +1641,82 @@ class TushareFetcher(BaseFetcher):
     
 
     
+    def _estimate_chip_distribution(self, stock_code: str, ts_code: str, end: str) -> ChipDistribution:
+        """Estimate the latest distribution from unadjusted bars, as in AkShare stock_cyq_em."""
+        import numpy as np
+
+        target = datetime.strptime(end, "%Y%m%d")
+        params = dict(ts_code=ts_code, start_date=(target - timedelta(days=400)).strftime("%Y%m%d"),
+                      end_date=end)
+        window = 210
+
+        def history(api: str, fields: list[str]) -> pd.DataFrame:
+            frame = self._call_api_with_rate_limit(api, **params)
+            if frame is None or len(frame) < window or not frame["ts_code"].eq(ts_code).all():
+                raise ValueError(f"Incomplete or mismatched {api} history")
+            frame = frame.set_index("trade_date").sort_index()
+            if not frame.index.is_unique or frame.index.hasnans:
+                raise ValueError(f"Invalid {api} trading dates")
+            frame = frame.tail(window)
+            pd.to_datetime(frame.index, format="%Y%m%d", errors="raise")
+            if frame.index[-1] != end:
+                raise ValueError(f"Stale {api} history")
+            return frame[fields].astype(float)
+
+        # Probe the more restricted endpoint first so daily-only accounts avoid extra requests.
+        basic = history("daily_basic", ["turnover_rate"])
+        bars = history("daily", ["open", "close", "high", "low"])
+        if not bars.index.equals(basic.index):
+            raise ValueError("Daily and turnover sessions differ")
+        rows = bars.join(basic).to_numpy()
+        if not np.isfinite(rows).all() or (rows[:, :4] <= 0).any() or (rows[:, 4] < 0).any():
+            raise ValueError("Invalid price or turnover")
+        if (bars.low > bars[["open", "close"]].min(axis=1)).any() or (
+            bars.high < bars[["open", "close"]].max(axis=1)
+        ).any():
+            raise ValueError("Inconsistent daily price range")
+
+        # AkShare uses 150 bins, a one-cent minimum step and a triangular daily density.
+        floor = bars.low.min()
+        step = max(0.01, (bars.high.max() - floor) / 149)
+        prices = floor + np.arange(150) * step
+        weights = np.zeros_like(prices)
+        for opening, close, high, low, turnover in rows:
+            rate = min(turnover / 100, 1.0)
+            weights *= 1 - rate
+            if high == low:
+                weights[int((low - floor) / step)] += 149 * rate / 2
+            else:
+                peak = (opening + close + high + low) / 4
+                triangle = np.minimum((prices - low) / (peak - low), (high - prices) / (high - peak))
+                weights += np.maximum(triangle, 0) * (2 * rate / (high - low))
+
+        cumulative = weights.cumsum()
+        if cumulative[-1] <= 0:
+            raise ValueError("No measurable chip mass")
+        cumulative /= cumulative[-1]
+        # The AkShare average-cost field is the median, not a weighted mean.
+        lo90, lo70, median, hi70, hi90 = prices[cumulative.searchsorted(
+            [0.05, 0.15, 0.5, 0.85, 0.95], side="right"
+        )]
+        winner = cumulative[prices <= bars.close.iloc[-1]][-1]
+        return ChipDistribution(
+            code=stock_code, date=target.date().isoformat(), source="tushare_local_estimate",
+            profit_ratio=float(winner), avg_cost=round(float(median), 2),
+            cost_90_low=round(float(lo90), 2), cost_90_high=round(float(hi90), 2),
+            concentration_90=float((hi90 - lo90) / (hi90 + lo90)),
+            cost_70_low=round(float(lo70), 2), cost_70_high=round(float(hi70), 2),
+            concentration_70=float((hi70 - lo70) / (hi70 + lo70)),
+        )
+
     def get_chip_distribution(self, stock_code: str) -> Optional[ChipDistribution]:
         """
         获取筹码分布数据
         
-        数据来源：ts.pro_api().cyq_chips()
+        数据来源：优先 cyq_chips，无权限或无数据时使用日线和换手率估算。
         包含：获利比例、平均成本、筹码集中度
         
         注意：ETF/指数没有筹码分布数据，会直接返回 None；港股不支持，直接返回 None。
-        5000积分以下每天访问15次,每小时访问5次
         
         Args:
             stock_code: 股票代码
@@ -1608,7 +1737,9 @@ class TushareFetcher(BaseFetcher):
             logger.warning(f"[Tushare] TushareFetcher does not support chip distribution for HK stock {stock_code}")
             return None
         
-        if self._api is None or self.is_api_denied("cyq_chips"):
+        if self._api is None or self.is_api_denied("daily"):
+            return None
+        if self.is_api_denied("cyq_chips") and self.is_api_denied("daily_basic"):
             return None
 
         try:
@@ -1619,13 +1750,19 @@ class TushareFetcher(BaseFetcher):
 
             ts_code = self._convert_stock_code(stock_code)
 
-            df = self._call_api_with_rate_limit(
-                "cyq_chips",
-                ts_code=ts_code,
-                start_date=start_date,
-                end_date=start_date,
-            )
-            if df is not None and not df.empty:
+            df = None
+            if not self.is_api_denied("cyq_chips"):
+                try:
+                    df = self._call_api_with_rate_limit(
+                        "cyq_chips", ts_code=ts_code, start_date=start_date, end_date=start_date,
+                    )
+                except TusharePermissionError:
+                    logger.debug("Tushare chip detail unavailable, trying daily turnover")
+            if df is None or df.empty:
+                if self.is_api_denied("daily_basic"):
+                    return None
+                return self._estimate_chip_distribution(stock_code, ts_code, start_date)
+            else:
                 from .realtime_types import safe_float
 
                 daily_df = self._call_api_with_rate_limit(
@@ -1643,6 +1780,7 @@ class TushareFetcher(BaseFetcher):
 
                 chip = ChipDistribution(
                     code=stock_code,
+                    source="tushare",
                     date=datetime.strptime(start_date, '%Y-%m-%d' if '-' in start_date else '%Y%m%d').strftime('%Y-%m-%d'),
                     profit_ratio=metrics['获利比例'],
                     avg_cost=metrics['平均成本'],

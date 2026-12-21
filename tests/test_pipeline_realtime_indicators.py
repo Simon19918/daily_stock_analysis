@@ -370,6 +370,41 @@ class TestEnhanceContextRealtimeOverride(unittest.TestCase):
             self.config = Config._load_from_env()
         self.pipeline = StockAnalysisPipeline(config=self.config)
 
+    @patch("src.core.pipeline.is_market_open", return_value=True)
+    @patch("src.core.pipeline.get_market_now")
+    def test_session_bar_priority_and_tushare_volume(self, now, _open):
+        session = date(2026, 11, 13)
+        now.return_value = datetime(2026, 11, 13, 16, tzinfo=timezone.utc)
+        df = _make_historical_df(last_date=session)
+        df["data_source"] = "TushareFetcher"
+        context = {"code": "600519", "today": df.iloc[-1].to_dict(),
+                   "yesterday": df.iloc[-2].to_dict()}
+        quote = _make_realtime_quote(price=110, high=111, low=109, volume=12300,
+                                     amount=135300000, provider_timestamp=session.isoformat())
+        quote.source = RealtimeSource.TUSHARE
+        trend = TrendAnalysisResult(code="600519", ma5=111, ma10=110, ma20=109)
+        phase = {"phase": "postmarket", "session_date": session.isoformat(),
+                 "is_trading_day": True, "is_partial_bar": False}
+
+        def inputs():
+            return (
+                self.pipeline._augment_historical_with_realtime(
+                    df, quote, "600519", market="cn", market_phase_context=phase),
+                self.pipeline._enhance_context(context, quote, None, trend, "Example",
+                                               market_phase_context=phase),
+            )
+
+        bars, enhanced = inputs()
+        pd.testing.assert_frame_equal(bars, df)
+        self.assertEqual(enhanced["today"], context["today"])
+        self.assertIn("realtime", enhanced)
+        phase.update(phase="intraday", is_partial_bar=True)
+        bars, enhanced = inputs()
+        self.assertEqual(bars.iloc[-1]["volume"], 1230000)
+        self.assertEqual(enhanced["today"]["volume"], 1230000)
+        self.assertEqual(enhanced["volume_change_ratio"], 1)
+        self.assertTrue(enhanced["today"]["is_estimated"])
+
     @patch("src.core.pipeline.get_market_now")
     @patch("src.core.pipeline.get_market_for_stock", return_value="cn")
     def test_today_overridden_when_realtime_and_trend_exist(

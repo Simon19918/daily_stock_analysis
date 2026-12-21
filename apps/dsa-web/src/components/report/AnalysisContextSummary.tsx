@@ -272,6 +272,13 @@ const getCount = (
   return overview.counts[status] || 0;
 };
 
+const OVERLAY_WARNING = 'intraday_realtime_overlay';
+const OVERLAY_MESSAGE = {
+  zh: '技术指标使用了实时行情估算，可能与正式收盘数据不同。',
+  en: 'Technical indicators use live estimates and may differ from final closing data.',
+  ko: '실시간 시세로 추정한 기술 지표는 확정 종가 기준과 다를 수 있습니다.',
+};
+
 const formatLimitation = (
   value: string,
   language: ReportLanguage,
@@ -315,6 +322,12 @@ export const AnalysisContextSummary: React.FC<AnalysisContextSummaryProps> = ({
     return null;
   }
 
+  const formatWarning = (warning: string) =>
+    warning === OVERLAY_WARNING ? OVERLAY_MESSAGE[reportLanguage] : warning;
+  const hasOverlayDetail = overview.blocks.some(block => block.warnings?.includes(OVERLAY_WARNING));
+  const summaryWarnings = overview.warnings?.filter(
+    warning => warning !== OVERLAY_WARNING || !hasOverlayDetail,
+  );
   const visibleCounts = STATUS_ORDER
     .map((status) => ({ status, value: getCount(overview, status) }))
     .filter((item) => item.value > 0);
@@ -429,10 +442,10 @@ export const AnalysisContextSummary: React.FC<AnalysisContextSummaryProps> = ({
             </div>
           ) : null}
 
-          {overview.warnings?.length ? (
+          {summaryWarnings?.length ? (
             <div className="mb-3 home-subpanel p-3 text-xs leading-5 text-warning">
               <span className="font-medium">{text.warnings}: </span>
-              {overview.warnings.join(', ')}
+              {summaryWarnings.map(formatWarning).join(', ')}
             </div>
           ) : null}
 
@@ -448,7 +461,9 @@ export const AnalysisContextSummary: React.FC<AnalysisContextSummaryProps> = ({
                     block.status,
                   ))
                   .join('; ')
-                : STATUS_FALLBACK_GUIDANCE[reportLanguage][block.status];
+                : block.status === 'partial' && block.warnings?.includes(OVERLAY_WARNING)
+                  ? null
+                  : STATUS_FALLBACK_GUIDANCE[reportLanguage][block.status];
               return (
                 <div key={block.key} className="home-subpanel p-3">
                   <div className="flex items-start justify-between gap-3">
@@ -466,7 +481,7 @@ export const AnalysisContextSummary: React.FC<AnalysisContextSummaryProps> = ({
 
                   {block.warnings?.length ? (
                     <p className="mt-2 text-xs leading-5 text-warning">
-                      {text.warnings}: {block.warnings.join(', ')}
+                      {text.warnings}: {block.warnings.map(formatWarning).join(', ')}
                     </p>
                   ) : null}
                   {detail ? (

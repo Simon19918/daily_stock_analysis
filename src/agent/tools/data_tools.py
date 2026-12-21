@@ -712,6 +712,7 @@ def _handle_get_capital_flow(stock_code: str) -> dict:
     return {
         "stock_code": stock_code,
         "status": status,
+        **({"trade_date": stock_flow["trade_date"]} if stock_flow.get("trade_date") else {}),
         "main_net_inflow": stock_flow.get("main_net_inflow"),
         "inflow_5d": stock_flow.get("inflow_5d"),
         "inflow_10d": stock_flow.get("inflow_10d"),
@@ -727,7 +728,7 @@ get_capital_flow_tool = ToolDefinition(
     name="get_capital_flow",
     description=(
         "Get main-force (主力) capital flow data for an A-share stock. "
-        "Returns today's net inflow, 5-day and 10-day cumulative inflows, "
+        "Returns the latest main net inflow, optional trade_date, 5-day and 10-day sums in CNY, "
         "and top sector-level capital flow rankings. "
         "Only supported for A-share individual stocks (not ETFs, indices, HK, or US stocks)."
     ),

@@ -1005,6 +1005,9 @@ const StockScreeningPage: React.FC = () => {
     setComparedCodes([]);
   }, []);
 
+  const targetExposure = candidates.length && candidates.every(item => typeof item.raw?.targetWeight === 'number')
+    ? candidates.reduce((sum, item) => sum + Number(item.raw.targetWeight), 0)
+    : null;
   const filteredSortedCandidates = useMemo(() => {
     const q = candidateQuery.trim().toLowerCase();
     const filtered = candidates.filter((item) => {
@@ -2099,7 +2102,15 @@ const StockScreeningPage: React.FC = () => {
       {screenMeta ? (
         <section className="rounded-2xl border border-border bg-card/95 p-4 shadow-soft-card">
           <div className="mb-5 flex flex-col gap-2 sm:flex-row sm:items-end sm:justify-between">
-            <h2 className="text-base font-semibold text-foreground">{copy.results}</h2>
+            <div>
+              <h2 className="text-base font-semibold text-foreground">{copy.results}</h2>
+              {targetExposure !== null && (
+                <p className="mt-1 text-xs text-secondary-text">
+                  {language === 'en' ? 'Model exposure' : '模拟仓位'} {formatNumber(targetExposure * 100, 1)}%
+                  {' · '}{language === 'en' ? 'Cash' : '现金'} {formatNumber(Math.max(0, 1 - targetExposure) * 100, 1)}%
+                </p>
+              )}
+            </div>
           <div className="flex items-center gap-2 rounded-full border border-border bg-surface px-3 py-2 text-xs text-secondary-text">
             <Search className="h-4 w-4 text-cyan" />
             {candidateQuery.trim().length > 0 || candidateRiskFilter !== 'all'
@@ -2184,12 +2195,24 @@ const StockScreeningPage: React.FC = () => {
                       <tr className="border-t border-border align-top transition-colors hover:bg-hover/50">
                         <td className="px-4 py-3 text-secondary-text">{item.rank}</td>
                         <td className="px-4 py-3 font-mono font-semibold text-foreground">{item.code}</td>
-                        <td className="px-4 py-3 font-semibold text-foreground">{item.name || '-'}</td>
+                        <td className="px-4 py-3 font-semibold text-foreground">
+                          {item.name || '-'}
+                          {typeof item.raw?.targetWeight === 'number' && (
+                            <div className="mt-0.5 whitespace-nowrap text-[11px] font-normal text-secondary-text">
+                              {language === 'en' ? 'Target' : '目标仓位'} {formatNumber(item.raw.targetWeight * 100, 1)}%
+                            </div>
+                          )}
+                        </td>
                         <td className="px-4 py-3 text-secondary-text">{item.industry || '-'}</td>
                         <td className="px-4 py-3 text-secondary-text">{formatNumber(item.price)}</td>
                         <td className="px-4 py-3 text-secondary-text">{formatNumber(item.changePct)}%</td>
                         <td className="px-4 py-3 font-bold text-cyan">
                           <div>{formatScore(item.score)}</div>
+                          {typeof item.raw?.trendScore === 'number' && (
+                            <div className="mt-0.5 text-[11px] font-normal text-secondary-text">
+                              {language === 'en' ? 'Trend' : '趋势分'} {formatNumber(item.raw.trendScore, 1)}
+                            </div>
+                          )}
                           {explicitFactorScore != null ? (
                             <div className="mt-0.5 text-[11px] font-normal text-secondary-text">
                               {qcopy.compareFactorScore} {formatScore(explicitFactorScore)}

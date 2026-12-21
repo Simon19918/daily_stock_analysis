@@ -485,6 +485,14 @@ def _is_akshare_empty_payload_error(func_name: str, exc: BaseException) -> bool:
     return "Expected axis has 0 elements" in message or "No objects to concatenate" in message
 
 
+def _dragon_tiger_summary(dates: set[date], source: str) -> Dict[str, Any]:
+    return {
+        "status": "ok", "is_on_list": bool(dates), "recent_count": len(dates),
+        "latest_date": max(dates).isoformat() if dates else None,
+        "source_chain": [source], "errors": [],
+    }
+
+
 class AkshareFundamentalAdapter:
     """AkShare adapter for fundamentals, capital flow and dragon-tiger signals."""
 
@@ -728,6 +736,17 @@ class AkshareFundamentalAdapter:
                     }
                     result["source_chain"].append(f"capital_stock:{stock_source}")
 
+        self._add_sector_capital_flow(result, top_n)
+        return result
+
+    def get_sector_capital_flow(self, top_n: int = 5) -> Dict[str, Any]:
+        """Fetch rankings only when another provider supplied the stock flow."""
+        result = {"status": "partial", "stock_flow": {}, "sector_rankings": {"top": [], "bottom": []},
+                  "source_chain": [], "errors": []}
+        self._add_sector_capital_flow(result, top_n)
+        return result
+
+    def _add_sector_capital_flow(self, result: Dict[str, Any], top_n: int) -> None:
         sector_df, sector_source, sector_errors = self._call_df_candidates([
             ("stock_sector_fund_flow_rank", {}),
         ])
@@ -750,65 +769,34 @@ class AkshareFundamentalAdapter:
         has_content = bool(result["stock_flow"] or result["sector_rankings"]["top"] or result["sector_rankings"]["bottom"])
         if not has_content and result["errors"]:
             result["status"] = "failed"
-        return result
 
     def get_dragon_tiger_flag(self, stock_code: str, lookback_days: int = 20) -> Dict[str, Any]:
-        """
-        Return dragon-tiger signal in lookback window.
-        """
-        result: Dict[str, Any] = {
-            "status": "not_supported",
-            "is_on_list": False,
-            "recent_count": 0,
-            "latest_date": None,
-            "source_chain": [],
-            "errors": [],
-        }
+        """Count unique listing dates from the full Eastmoney detail table."""
+        from src.core.trading_calendar import get_market_now, get_trading_dates
 
+        now = get_market_now("cn")
+        start = now.date() - timedelta(days=max(1, lookback_days) - 1)
+        end = now.date() if now.hour >= 15 else now.date() - timedelta(days=1)
         df, source, errors = self._call_df_candidates([
-            ("stock_lhb_stock_statistic_em", {}),
-            ("stock_lhb_detail_em", {}),
-            ("stock_lhb_jgmmtj_em", {}),
+            ("stock_lhb_detail_em", {"start_date": start.strftime("%Y%m%d"), "end_date": end.strftime("%Y%m%d")}),
         ])
-        result["errors"].extend(errors)
-        if df is None:
-            return result
-
-        # Try code filter
-        code_cols = [c for c in df.columns if any(k in str(c) for k in ("代码", "股票代码", "证券代码"))]
-        target = _normalize_code(stock_code)
-        matched = pd.DataFrame()
-        for col in code_cols:
-            try:
-                series = df[col].astype(str).map(_normalize_code)
-                cur = df[series == target]
-                if not cur.empty:
-                    matched = cur
-                    break
-            except Exception:
-                continue
-        if matched.empty:
-            result["source_chain"].append(f"dragon_tiger:{source}")
-            result["status"] = "ok" if code_cols else "partial"
-            return result
-
-        date_col = next((c for c in matched.columns if any(k in str(c) for k in ("日期", "上榜", "交易日", "time"))), None)
-        parsed_dates: List[datetime] = []
-        if date_col is not None:
-            for val in matched[date_col].astype(str).tolist():
-                try:
-                    parsed_dates.append(pd.to_datetime(val).to_pydatetime())
-                except Exception:
-                    continue
-        now = datetime.now()
-        start = now - timedelta(days=max(1, lookback_days))
-        recent_dates = [d for d in parsed_dates if start <= d <= now]
-
-        result["is_on_list"] = bool(recent_dates)
-        result["recent_count"] = len(recent_dates) if recent_dates else int(len(matched))
-        result["latest_date"] = max(recent_dates).date().isoformat() if recent_dates else (
-            max(parsed_dates).date().isoformat() if parsed_dates else None
-        )
-        result["status"] = "ok"
-        result["source_chain"].append(f"dragon_tiger:{source}")
-        return result
+        failed = {"status": "failed", "errors": errors or ["stock_lhb_detail_em: incomplete detail"],
+                  "source_chain": ["dragon_tiger:stock_lhb_detail_em"]}
+        if df is None or df.empty:
+            return failed
+        code_col = next((key for key in ("代码", "股票代码", "证券代码") if key in df), None)
+        date_col = next((key for key in ("上榜日", "交易日", "日期") if key in df), None)
+        if not code_col or not date_col:
+            return failed
+        dates = pd.to_datetime(df[date_col].astype(str), errors="coerce").dt.date
+        codes = df[code_col].map(_normalize_code)
+        if dates.isna().any() or not codes.str.fullmatch(r"[0-9]{6}").all():
+            return failed
+        recent = dates.between(start, end)
+        if not recent.any():
+            return failed
+        sessions = get_trading_dates("cn", start, end)
+        if sessions is not None and not set(sessions.date).issubset(set(dates[recent])):
+            return failed
+        hits = set(dates[recent & (codes == _normalize_code(stock_code))])
+        return _dragon_tiger_summary(hits, f"dragon_tiger:{source}")

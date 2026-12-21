@@ -202,7 +202,7 @@ def test_provider_dataset_market_matrix_matches_fundamental_runtime_routes() -> 
         "tw",
         "au",
     ]
-    assert "financial.snapshot" not in _provider(overview, "tushare")["datasets"]
+    assert _provider(overview, "tushare")["dataset_markets"]["financial.snapshot"] == ["cn"]
     assert "financial.snapshot" not in _provider(overview, "longbridge")["datasets"]
     assert _provider(overview, "tushare")["dataset_markets"]["quote.realtime"] == ["cn"]
     assert "index.daily" not in _provider(overview, "tushare")["datasets"]
@@ -754,7 +754,7 @@ def test_fundamental_dataset_quality_is_market_aware() -> None:
 
     assert fundamental_quality["status"] == "partial"
     assert fundamental_quality["coverage"]["markets"]["cn"]["status"] == "ok"
-    assert fundamental_quality["coverage"]["markets"]["cn"]["source"] == "akshare"
+    assert fundamental_quality["coverage"]["markets"]["cn"]["source"] == "tushare"
     assert fundamental_quality["coverage"]["markets"]["hk"]["status"] == "unavailable"
     assert fundamental_quality["coverage"]["markets"]["hk"]["source"] is None
     assert fundamental_quality["coverage"]["markets"]["us"]["status"] == "unavailable"

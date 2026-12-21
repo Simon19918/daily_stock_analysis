@@ -1812,9 +1812,24 @@ def _call_screening_screen(
     progress_callback: Callable[[int, str], None] | None = None,
     candidate_context_cache: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Any:
-    pipeline_config = ScreeningPipelineConfig.from_env(
-        overrides=_build_screening_runtime_env(config, max_results=max_results),
-    )
+    from src.services.screening.strategy import load_all_strategies
+
+    overrides = _build_screening_runtime_env(config, max_results=max_results)
+    pipeline_config = ScreeningPipelineConfig.from_env(overrides=overrides)
+    strat = load_all_strategies(pipeline_config.strategies_dir).get(strategy)
+    if market == "cn" and strat and strat.screening.portfolio_profile.get("research_pool_size"):
+        # Only change DSA defaults. Explicit operator limits remain authoritative.
+        for key, value in (
+            ("LLM_CANDIDATE_MULTIPLIER", 4),
+            ("LLM_MAX_CANDIDATES", DSA_SCREENING_LLM_MAX_CANDIDATES),
+            ("DAILY_FETCH_MAX_WORKERS", 3),
+        ):
+            if key in overrides:
+                overrides[key] = str(value)
+        # The full ranking schema includes thesis, risk and evidence for each pick.
+        if not (pipeline_config.runtime_env or {}).get("LLM_MAX_TOKENS"):
+            overrides["LLM_MAX_TOKENS"] = "6144"
+        pipeline_config = ScreeningPipelineConfig.from_env(overrides=overrides)
     with screening_runtime_env(pipeline_config.runtime_env):
         pipeline_context = _build_screening_context(
             config,
@@ -1823,6 +1838,11 @@ def _call_screening_screen(
             candidate_context_cache=candidate_context_cache,
         )
 
+        pipeline_context["screening_heat"] = _screening_member_heat
+        pipeline_context.setdefault("llm", {}).update(
+            candidate_multiplier=pipeline_config.llm_candidate_multiplier,
+            max_candidates=pipeline_config.llm_max_candidates,
+        )
         daily_history_fetcher = _build_screening_dsa_daily_history_fetcher()
         with _screening_litellm_headers(config):
             return run_screening_pipeline(
@@ -1836,6 +1856,28 @@ def _call_screening_screen(
                 progress_callback=progress_callback,
                 daily_history_fetcher=daily_history_fetcher,
             )
+
+
+def _screening_member_heat() -> Tuple[Dict[str, float], str]:
+    """Use confirmed members only. Board leaders are not a constituent list."""
+    snapshot = _load_screening_hotspot_cache(provider="akshare", top=12) or {}
+    stamp = _parse_cache_datetime(snapshot.get("cached_at"))
+    if not stamp or not 0 <= (datetime.now(timezone.utc) - stamp).total_seconds() <= 86400:
+        return {}, "Hotspot snapshot missing or expired; no member heat applied"
+    topics = {row["topic"]: _safe_float(row.get("heat_score")) for row in snapshot["hotspots"]
+              if isinstance(row, dict) and row.get("topic")}
+    provider = DsaEastMoneyHotspotProvider()
+    frames = provider.prepare_constituents(list(topics))
+    scores: Dict[str, float] = {}
+    matched = 0
+    for topic, heat in topics.items():
+        frame = frames.get(topic)
+        if heat is None or frame is None or frame.empty:
+            continue
+        matched += 1
+        for code in frame["code"]:
+            scores[code] = max(scores.get(code, 0.0), heat)
+    return scores, f"Sina membership {matched}/{len(topics)} boards, hotspot snapshot {stamp.isoformat()}"
 
 
 def _build_screening_dsa_daily_history_fetcher() -> Optional[Callable[..., Any]]:
@@ -2378,7 +2420,7 @@ class DsaEastMoneyHotspotProvider:
             call_name="screening.sina_constituents",
         )
 
-    def prepare_constituents(self, topics: List[str]) -> None:
+    def prepare_constituents(self, topics: List[str]) -> Dict[str, Any]:
         # One worker per batch avoids starting a Python interpreter for every board on Windows.
         if not hasattr(self, "_sina_frames"):
             self._sina_frames: Dict[str, Any] = {}
@@ -2396,6 +2438,7 @@ class DsaEastMoneyHotspotProvider:
                 logger.warning("Sina constituent batch failed, using backup sources: %s", exc)
             finally:
                 self._CONSTITUENT_WORKER_SLOTS.release()
+        return self._sina_frames
 
     def stock_board_concept_cons_em(self, symbol: str = "") -> Any:
         with self._source_call_budget():

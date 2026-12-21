@@ -580,3 +580,25 @@ def test_rank_candidates_with_metadata_reports_all_invalid_models() -> None:
     assert result.failure_reason == "invalid_response"
     assert result.attempted_models == ["deepseek/deepseek-chat", "openai/gpt-4o"]
     assert len(result.errors) == 2
+
+
+def test_sector_pool_limits_related_financial_industries_and_backfills():
+    import pandas as pd
+    from src.services.screening.pipeline import _sector_pool
+
+    rows = pd.DataFrame({"industry": ["银行", "保险", "银行", "软件", "电力", "煤炭"]})
+    assert list(_sector_pool(rows, 4, {}).index) == [0, 3, 4, 5]
+    assert list(_sector_pool(rows.iloc[:3], 2, {}).index) == [0, 1]
+
+
+def test_relative_valuation_compares_peers_and_keeps_small_groups():
+    import pandas as pd
+    from src.services.screening.scorer import _compute_value_score
+
+    rows = pd.DataFrame({"industry": ["甲"] * 5 + ["乙"] * 5 + ["丙"],
+                         "pe_ratio": range(1, 12), "pb_ratio": range(1, 12)})
+    base = _compute_value_score(rows)
+    adjusted = _compute_value_score(rows, 0.5)
+    assert adjusted.iloc[5] > base.iloc[5]
+    assert adjusted.iloc[4] < base.iloc[4]
+    assert adjusted.iloc[10] == base.iloc[10]

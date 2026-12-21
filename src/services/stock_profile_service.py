@@ -384,7 +384,7 @@ class StockProfileService:
             None,
             persisted_fundamental,
         )
-        context_overview = extract_analysis_context_pack_overview(context_snapshot)
+        context_overview = extract_analysis_context_pack_overview(context_snapshot, raw_result)
         market_structure = extract_market_structure_detail_field(
             context_snapshot,
             raw_result,

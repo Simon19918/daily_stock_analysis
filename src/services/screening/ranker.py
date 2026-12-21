@@ -493,13 +493,20 @@ def _candidate_detail(p: Pick, *, detail: str) -> str:
             f"- {p.code} {p.name}: rank={p.rank}, "
             f"screen_score={p.screen_score:.1f}, final_score={p.final_score:.1f}"
         )
+    trend = ""
+    if p.relative_strength is not None:
+        trend = (
+            f"strict_ma_bullish={p.strict_ma_bullish}, change_5d={p.change_5d}, "
+            f"change_20d={p.change_20d}, relative_strength={p.relative_strength:.2f}, "
+            f"multi_momentum={p.multi_momentum}, "
+        )
     if detail == "compact":
         return (
             f"- {p.code} {p.name}: rank={p.rank}, price={p.price}, "
             f"change_pct={p.change_pct}%, amount={p.amount:.0f}, "
             f"screen_score={p.screen_score:.1f}, industry={p.industry or 'unknown'}, "
             f"concepts={p.concepts or 'unknown'}, board_heat_score={p.board_heat_score}, "
-            f"signal_score={p.signal_score}, dsa_context={_format_dsa_context_for_prompt(p)}"
+            f"{trend}signal_score={p.signal_score}, dsa_context={_format_dsa_context_for_prompt(p)}"
         )
     return (
         f"- {p.code} {p.name}: price={p.price}, change_pct={p.change_pct}%, "
@@ -514,7 +521,7 @@ def _candidate_detail(p: Pick, *, detail: str) -> str:
         f"board_heat_cooling_score={p.board_heat_cooling_score}, "
         f"board_heat_observations={p.board_heat_observations}, "
         f"board_heat_state={p.board_heat_state or 'unknown'}, "
-        f"change_60d={p.change_60d}, signal_score={p.signal_score}, "
+        f"{trend}change_60d={p.change_60d}, signal_score={p.signal_score}, "
         f"macd={p.macd_status}, rsi={p.rsi_status}, "
         f"breakout_20d_pct={p.breakout_20d_pct}, range_20d_pct={p.range_20d_pct}, "
         f"volume_ratio_20d={p.volume_ratio_20d}, body_pct={p.body_pct}, "

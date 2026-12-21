@@ -46,34 +46,53 @@ class TestFundamentalAdapter(unittest.TestCase):
         self.assertIsNotNone(row)
         self.assertEqual(row["值"], 1)
 
-    def test_dragon_tiger_no_match_with_code_column_is_ok(self) -> None:
+    @patch("src.core.trading_calendar.get_market_now", return_value=datetime(2026, 12, 21, 20))
+    def test_dragon_tiger_no_match_with_code_column_is_ok(self, _now) -> None:
         adapter = AkshareFundamentalAdapter()
         df = pd.DataFrame(
             {
                 "股票代码": ["600000"],
-                "日期": ["2026-01-01"],
+                "日期": ["2026-12-21"],
             }
         )
-        with patch.object(adapter, "_call_df_candidates", return_value=(df, "stock_lhb_stock_statistic_em", [])):
-            result = adapter.get_dragon_tiger_flag("600519")
+        with patch.object(adapter, "_call_df_candidates", return_value=(df, "stock_lhb_detail_em", [])):
+            result = adapter.get_dragon_tiger_flag("600519", lookback_days=1)
         self.assertEqual(result["status"], "ok")
         self.assertFalse(result["is_on_list"])
         self.assertEqual(result["recent_count"], 0)
 
-    def test_dragon_tiger_match_is_ok(self) -> None:
+    @patch("src.core.trading_calendar.get_market_now", return_value=datetime(2026, 12, 21, 20))
+    def test_dragon_tiger_match_is_ok(self, _now) -> None:
         adapter = AkshareFundamentalAdapter()
-        today = pd.Timestamp.now().strftime("%Y-%m-%d")
+        today = "2026-12-21"
         df = pd.DataFrame(
             {
                 "股票代码": ["600519"],
                 "日期": [today],
             }
         )
-        with patch.object(adapter, "_call_df_candidates", return_value=(df, "stock_lhb_stock_statistic_em", [])):
-            result = adapter.get_dragon_tiger_flag("600519")
+        with patch.object(adapter, "_call_df_candidates", return_value=(df, "stock_lhb_detail_em", [])):
+            result = adapter.get_dragon_tiger_flag("600519", lookback_days=1)
         self.assertEqual(result["status"], "ok")
         self.assertTrue(result["is_on_list"])
-        self.assertGreaterEqual(result["recent_count"], 1)
+        self.assertEqual(result["recent_count"], 1)
+
+    def test_dragon_tiger_detail_counts_dates_and_rejects_missing_data(self):
+        adapter = AkshareFundamentalAdapter()
+        df = pd.DataFrame({"代码": ["600519"] * 4 + ["600000"],
+                           "上榜日": ["2026-12-01", "2026-12-02", "2026-12-02", "2026-12-18", "2026-12-21"]})
+        with patch("src.core.trading_calendar.get_market_now", return_value=datetime(2026, 12, 21, 20)), \
+                patch("src.core.trading_calendar.get_trading_dates",
+                      return_value=pd.DatetimeIndex(["2026-12-02", "2026-12-18", "2026-12-21"])) as sessions, \
+                patch.object(adapter, "_call_df_candidates", return_value=(df, "stock_lhb_detail_em", [])) as call:
+            result = adapter.get_dragon_tiger_flag("600519")
+            self.assertEqual(result["recent_count"], 2)
+            self.assertEqual(result["latest_date"], "2026-12-18")
+            call.assert_called_once_with([("stock_lhb_detail_em", {"start_date": "20261202", "end_date": "20261221"})])
+            sessions.return_value = pd.DatetimeIndex(["2026-12-03"])
+            self.assertEqual(adapter.get_dragon_tiger_flag("600519")["status"], "failed")
+            call.return_value = (None, None, ["unavailable"])
+            self.assertEqual(adapter.get_dragon_tiger_flag("600519")["status"], "failed")
 
     def test_fundamental_bundle_includes_financial_report_and_dividend_payload(self) -> None:
         adapter = AkshareFundamentalAdapter()

@@ -13,8 +13,11 @@ from src.services.screening.models import HardFilterConfig
 
 logger = logging.getLogger(__name__)
 _DAILY_FILTER_DEFAULTS = {
+    "relative_strength_min": None,
+    "multi_momentum_min": None,
     "change_60d_min": None,
     "change_60d_max": None,
+    "require_strict_ma_bullish": False,
     "require_ma_bullish": False,
     "require_price_above_ma20": False,
     "signal_score_min": None,
@@ -75,8 +78,11 @@ def apply_hard_filters(df: pd.DataFrame, filters: HardFilterConfig) -> pd.DataFr
     mask = _filter_min(result, mask, ["change_pct", "涨跌幅"], filters.change_pct_min)
     mask = _filter_max(result, mask, ["change_pct", "涨跌幅"], filters.change_pct_max)
 
+    mask = _filter_min(result, mask, ["relative_strength"], filters.relative_strength_min)
+    mask = _filter_min(result, mask, ["multi_momentum"], filters.multi_momentum_min)
     mask = _filter_min(result, mask, ["change_60d"], filters.change_60d_min)
     mask = _filter_max(result, mask, ["change_60d"], filters.change_60d_max)
+    mask = _filter_bool_true(result, mask, "strict_ma_bullish", filters.require_strict_ma_bullish)
     mask = _filter_bool_true(result, mask, "ma_bullish", filters.require_ma_bullish)
     mask = _filter_bool_true(result, mask, "price_above_ma20", filters.require_price_above_ma20)
     mask = _filter_min(result, mask, ["signal_score"], filters.signal_score_min)
@@ -240,9 +246,13 @@ def hard_filter_rejection_summary(
     record_min("turnover_rate_min", ["turnover_rate", "换手率"], filters.turnover_rate_min)
     record_min("change_pct_min", ["change_pct", "涨跌幅"], filters.change_pct_min)
     record_max("change_pct_max", ["change_pct", "涨跌幅"], filters.change_pct_max)
+    record_min("relative_strength_min", ["relative_strength"], filters.relative_strength_min)
+    record_min("multi_momentum_min", ["multi_momentum"], filters.multi_momentum_min)
     record_min("change_60d_min", ["change_60d"], filters.change_60d_min)
     record_max("change_60d_max", ["change_60d"], filters.change_60d_max)
 
+    if filters.require_strict_ma_bullish:
+        record("require_strict_ma_bullish", _filter_bool_true(df, mask, "strict_ma_bullish", True))
     if filters.require_ma_bullish:
         record("require_ma_bullish", _filter_bool_true(df, mask, "ma_bullish", True))
     if filters.require_price_above_ma20:
@@ -340,9 +350,13 @@ def hard_filter_waterfall(
     record_min("turnover_rate_min", ["turnover_rate", "换手率"], filters.turnover_rate_min)
     record_min("change_pct_min", ["change_pct", "涨跌幅"], filters.change_pct_min)
     record_max("change_pct_max", ["change_pct", "涨跌幅"], filters.change_pct_max)
+    record_min("relative_strength_min", ["relative_strength"], filters.relative_strength_min)
+    record_min("multi_momentum_min", ["multi_momentum"], filters.multi_momentum_min)
     record_min("change_60d_min", ["change_60d"], filters.change_60d_min)
     record_max("change_60d_max", ["change_60d"], filters.change_60d_max)
 
+    if filters.require_strict_ma_bullish:
+        record("require_strict_ma_bullish", _filter_bool_true(df, mask, "strict_ma_bullish", True), ["strict_ma_bullish"])
     if filters.require_ma_bullish:
         record("require_ma_bullish", _filter_bool_true(df, mask, "ma_bullish", True), ["ma_bullish"])
     if filters.require_price_above_ma20:
@@ -377,8 +391,11 @@ def hard_filter_waterfall(
 def requires_daily_features(filters: HardFilterConfig) -> bool:
     """Return whether a hard-filter config needs daily K-line features."""
     return any([
+        filters.relative_strength_min is not None,
+        filters.multi_momentum_min is not None,
         filters.change_60d_min is not None,
         filters.change_60d_max is not None,
+        filters.require_strict_ma_bullish,
         filters.require_ma_bullish,
         filters.require_price_above_ma20,
         filters.signal_score_min is not None,

@@ -1,18 +1,22 @@
 import { expect, test } from '@playwright/test';
 
+if (process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH) {
+  test.use({ launchOptions: { executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH } });
+}
+
 const overview = {
   as_of: '2026-10-01T09:30:00+08:00',
   providers: [{
-    name: 'akshare', label: 'AkShare', enabled: true, configured: true,
+    name: 'tushare', label: 'Tushare', enabled: true, configured: true,
     status: 'partial', priority: 0, markets: ['CN'],
     datasets: ['financial.snapshot'], dataset_markets: { 'financial.snapshot': ['CN'] },
     warnings: ['runtime_probe_unknown'], last_error: null, cooldown: false,
   }],
   datasets: [{
-    dataset: 'financial.snapshot', status: 'partial', source: 'akshare', stale: null,
+    dataset: 'financial.snapshot', status: 'partial', source: 'tushare', stale: null,
     last_success: null, last_error: null, fallback_from: [],
     coverage: { markets: {
-      cn: { status: 'ok', source: 'akshare' },
+      cn: { status: 'ok', source: 'tushare' },
       hk: { status: 'unavailable', source: null },
       us: { status: 'unavailable', source: null },
     } },
@@ -54,9 +58,9 @@ for (const state of ['partial', 'empty', 'error'] as const) {
     await page.goto('/data');
     await expect(page.getByRole('heading', { name: '数据中心', exact: true })).toBeVisible();
     if (state === 'partial') {
-      await expect(page.getByText('AkShare', { exact: true })).toBeVisible();
+      await expect(page.getByText('Tushare', { exact: true })).toBeVisible();
       const row = page.getByRole('row').filter({ hasText: 'financial.snapshot' });
-      await expect(row.getByRole('cell', { name: 'cn: akshare', exact: true })).toBeVisible();
+      await expect(row.getByRole('cell', { name: 'cn: tushare', exact: true })).toBeVisible();
       await expect(row.getByText('partial', { exact: true })).toBeVisible();
       await expect(page.getByText('cn: tencent / us: yfinance', { exact: true })).toBeVisible();
       await expect(page.getByRole('row').filter({ hasText: 'screening.snapshot' })).toContainText('unknown');

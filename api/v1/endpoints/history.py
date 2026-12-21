@@ -622,7 +622,7 @@ def get_history_detail(
         # 注意：使用 `is None` 而非 `or`，避免把 0.0（平盘）误判为缺失值；
         # 同时不混用 `change_60d`（60 日累计涨跌幅）作为日内 change_pct 的兜底。
         context_snapshot = result.get("context_snapshot")
-        analysis_context_pack_overview = extract_analysis_context_pack_overview(context_snapshot)
+        analysis_context_pack_overview = extract_analysis_context_pack_overview(context_snapshot, result.get("raw_result"))
         market_phase_summary = result.get("market_phase_summary")
         if market_phase_summary is None:
             market_phase_summary = extract_market_phase_summary(context_snapshot)

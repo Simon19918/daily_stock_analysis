@@ -1305,7 +1305,7 @@ def get_analysis_status(task_id: str) -> TaskStatus:
             # Extract current_price / change_pct from context_snapshot
             skills = None
             context_snapshot = parse_json_field(getattr(record, 'context_snapshot', None))
-            analysis_context_pack_overview = extract_analysis_context_pack_overview(context_snapshot)
+            analysis_context_pack_overview = extract_analysis_context_pack_overview(context_snapshot, raw_result)
             market_phase_summary = _display_market_phase_summary(record.code, context_snapshot)
             api_context_snapshot = sanitize_context_snapshot_for_api(context_snapshot)
             if context_snapshot and isinstance(context_snapshot, dict):

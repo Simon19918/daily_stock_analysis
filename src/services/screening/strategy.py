@@ -49,6 +49,8 @@ _SCREENING_KEYS = {
 }
 _HARD_FILTER_KEYS = set(HardFilterConfig.__dataclass_fields__.keys())
 _SCORING_PROFILE_KEYS = {
+    "trend_blend",
+    "industry_value_weight",
     "momentum_base",
     "momentum_intraday_slope",
     "momentum_chase_start_pct",
@@ -142,7 +144,7 @@ _RISK_PROFILE_KEYS = {
     "fallback_daily_errors_points",
     "fetch_failed_daily_points",
 }
-_PORTFOLIO_PROFILE_KEYS = {"max_same_bucket", "concentration_penalty", "buckets"}
+_PORTFOLIO_PROFILE_KEYS = {"volatility_budget_pct", "research_pool_size", "max_same_bucket", "concentration_penalty", "buckets"}
 _SCORECARD_PROFILE_KEYS = {
     "value_quality_value_min",
     "value_quality_stability_min",
@@ -244,6 +246,24 @@ def load_strategy(filepath: Path) -> Strategy:
     from src.services.screening.scorer import normalized_factor_weights
 
     normalized_factor_weights(screening)
+    if "industry_value_weight" in screening.scoring_profile:
+        weight = _coerce_finite_float(screening.scoring_profile["industry_value_weight"], filepath.name)
+        if not 0 <= weight <= 1:
+            raise ValueError(f"industry_value_weight must be between 0 and 1 in {filepath.name}")
+    if "trend_blend" in screening.scoring_profile:
+        blend = _coerce_finite_float(screening.scoring_profile["trend_blend"], filepath.name)
+        if not 0 <= blend <= 1:
+            raise ValueError(f"trend_blend must be between 0 and 1 in {filepath.name}")
+        screening.scoring_profile["trend_blend"] = blend
+    if "volatility_budget_pct" in screening.portfolio_profile:
+        budget = _coerce_finite_float(screening.portfolio_profile["volatility_budget_pct"], filepath.name)
+        if budget <= 0:
+            raise ValueError(f"volatility_budget_pct must be positive in {filepath.name}")
+        screening.portfolio_profile["volatility_budget_pct"] = budget
+    if "research_pool_size" in screening.portfolio_profile:
+        size = screening.portfolio_profile["research_pool_size"]
+        if type(size) is not int or size < 1:
+            raise ValueError(f"research_pool_size must be a positive integer in {filepath.name}")
 
     return Strategy(
         name=data.get("name", filepath.stem),
@@ -309,7 +329,7 @@ def list_strategies(strategies_dir: Path | None = None) -> list[StrategyInfo]:
     infos: list[StrategyInfo] = []
     for s in strategies.values():
         try:
-            daily_required = requires_daily_features(s.screening.hard_filters)
+            daily_required = bool(daily_scoring_fields(s.screening)) or requires_daily_features(s.screening.hard_filters)
             infos.append(StrategyInfo(
                 name=s.name,
                 display_name=s.display_name,
@@ -322,7 +342,7 @@ def list_strategies(strategies_dir: Path | None = None) -> list[StrategyInfo]:
                 requires_daily_features=daily_required,
                 data_requirements=_strategy_data_requirements(s, daily_required=daily_required),
                 required_snapshot_fields=_required_snapshot_fields(s.screening.hard_filters),
-                required_daily_fields=_required_daily_fields(s.screening.hard_filters),
+                required_daily_fields=_required_daily_fields(s.screening),
                 active_filters=_active_hard_filters(s.screening.hard_filters),
                 factor_weights=normalized_factor_weights(s.screening),
                 profile_keys=_strategy_profile_keys(s.screening),
@@ -606,8 +626,8 @@ def compare_strategies(
         missing = exc.args[0]
         raise ValueError(f"Strategy '{missing}' not found") from exc
 
-    base_daily = requires_daily_features(base.screening.hard_filters)
-    target_daily = requires_daily_features(target.screening.hard_filters)
+    base_daily = bool(daily_scoring_fields(base.screening)) or requires_daily_features(base.screening.hard_filters)
+    target_daily = bool(daily_scoring_fields(target.screening)) or requires_daily_features(target.screening.hard_filters)
     differences = {
         "identity": _mapping_diff(
             {
@@ -634,8 +654,8 @@ def compare_strategies(
             _required_snapshot_fields(target.screening.hard_filters),
         ),
         "required_daily_fields": _list_diff(
-            _required_daily_fields(base.screening.hard_filters),
-            _required_daily_fields(target.screening.hard_filters),
+            _required_daily_fields(base.screening),
+            _required_daily_fields(target.screening),
         ),
         "active_filters": _list_diff(
             _active_hard_filters(base.screening.hard_filters),
@@ -830,9 +850,22 @@ def _required_snapshot_fields(filters_config: HardFilterConfig) -> list[str]:
     return list(dict.fromkeys(fields))
 
 
-def _required_daily_fields(filters_config: HardFilterConfig) -> list[str]:
+def daily_scoring_fields(config: ScreeningConfig) -> list[str]:
+    fields = []
+    if config.scoring_profile.get("trend_blend"):
+        fields.extend(["relative_strength", "multi_momentum", "change_60d", "strict_ma_bullish"])
+    if config.portfolio_profile.get("volatility_budget_pct"):
+        fields.append("volatility_20d_pct")
+    return fields
+
+
+def _required_daily_fields(config: ScreeningConfig) -> list[str]:
+    filters_config = config.hard_filters
     checks = [
+        ("relative_strength", filters_config.relative_strength_min is not None),
+        ("multi_momentum", filters_config.multi_momentum_min is not None),
         ("change_60d", filters_config.change_60d_min is not None or filters_config.change_60d_max is not None),
+        ("strict_ma_bullish", filters_config.require_strict_ma_bullish),
         ("ma_bullish", filters_config.require_ma_bullish),
         ("price_above_ma20", filters_config.require_price_above_ma20),
         ("signal_score", filters_config.signal_score_min is not None),
@@ -872,7 +905,8 @@ def _required_daily_fields(filters_config: HardFilterConfig) -> list[str]:
         ),
         ("atr_20_pct", filters_config.atr_20_pct_min is not None or filters_config.atr_20_pct_max is not None),
     ]
-    return [field for field, enabled in checks if enabled]
+    fields = [field for field, enabled in checks if enabled]
+    return list(dict.fromkeys(fields + daily_scoring_fields(config)))
 
 
 def _strategy_profile_keys(screening: ScreeningConfig) -> dict[str, list[str]]:

@@ -1373,6 +1373,7 @@ class Config:
 
     # === 数据源 API Token ===
     tushare_token: Optional[str] = None
+    qt_sector_env_file: Optional[str] = None
     tickplus_api_key: Optional[str] = None
     tickplus_priority: int = 0
     tickflow_api_key: Optional[str] = None
@@ -2338,6 +2339,7 @@ class Config:
             feishu_app_secret=os.getenv('FEISHU_APP_SECRET'),
             feishu_folder_token=os.getenv('FEISHU_FOLDER_TOKEN'),
             tushare_token=os.getenv('TUSHARE_TOKEN'),
+            qt_sector_env_file=os.getenv('QT_SECTOR_ENV_FILE'),
             tickplus_api_key=os.getenv('TICKPLUS_API_KEY'),
             tickplus_priority=parse_env_int(os.getenv('TICKPLUS_PRIORITY'), 0, field_name='TICKPLUS_PRIORITY', minimum=0),
             tickflow_api_key=os.getenv('TICKFLOW_API_KEY'),

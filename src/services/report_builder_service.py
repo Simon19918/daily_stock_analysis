@@ -414,7 +414,7 @@ def build_analysis_report_payload(
         if market_structure is not None:
             break
 
-    analysis_context_pack_overview = extract_analysis_context_pack_overview(context_snapshot)
+    analysis_context_pack_overview = extract_analysis_context_pack_overview(context_snapshot, raw_result_data)
     api_context_snapshot = sanitize_context_snapshot_for_api(context_snapshot)
     news_disclosure = empty_news_disclosure_from_stored(
         raw_result_data,

@@ -194,7 +194,7 @@ def build_history_run_flow_snapshot(
     raw = _as_mapping(raw_result if raw_result is not None else getattr(record, "raw_result", None))
     diagnostics = _as_mapping(snapshot.get("diagnostics")) if snapshot else {}
     diagnostics = _normalize_history_diagnostics_for_record(record, snapshot, diagnostics)
-    overview = extract_analysis_context_pack_overview(snapshot) if snapshot else None
+    overview = extract_analysis_context_pack_overview(snapshot, raw) if snapshot else None
     overview_metadata = overview.get("metadata") if isinstance((overview or {}).get("metadata"), Mapping) else {}
 
     query_id = _safe_text(getattr(record, "query_id", None), max_length=96) or diagnostics.get("query_id") or "unknown"

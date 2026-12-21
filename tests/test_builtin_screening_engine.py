@@ -30,7 +30,7 @@ SCREENING_ROOT = REPO_ROOT / "src" / "services" / "screening"
 # Original code written for this repo, not derived from AlphaSift: the
 # bundled-engine derivation notice does not apply to these files. Keep
 # this list explicit — anything not listed here is still checked.
-ORIGINAL_SCREENING_FILES = frozenset({"factor_mapping.py"})
+ORIGINAL_SCREENING_FILES = frozenset({"factor_mapping.py", "trend_backtest.py"})
 
 
 def test_screening_modelflare_channel_uses_shared_default_endpoint() -> None:
@@ -113,11 +113,21 @@ def test_bundled_strategies_are_loaded_from_the_internal_package() -> None:
         "dual_low",
         "low_volatility_quality",
         "momentum_quality",
+        "momentum_quality_experimental",
         "oversold_reversal",
         "quality_value",
         "shrink_pullback",
         "volume_breakout",
     }
+    original = strategies["momentum_quality"].screening
+    experiment = strategies["momentum_quality_experimental"].screening
+    assert original.portfolio_profile["research_pool_size"] == 24
+    assert original.hard_filters.relative_strength_min is None
+    assert experiment.portfolio_profile["research_pool_size"] == 100
+    assert experiment.portfolio_profile["volatility_budget_pct"] == 15
+    assert experiment.scoring_profile["trend_blend"] == .35
+    assert experiment.hard_filters.relative_strength_min is None
+    assert experiment.hard_filters.multi_momentum_min is None
     assert strategies["dual_low"].screening.factor_weights["value"] < 0.40
 
 

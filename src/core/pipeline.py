@@ -54,7 +54,7 @@ from src.report_language import (
 )
 from src.search_service import SearchService
 from src.analysis_context_pack_prompt import format_analysis_context_pack_prompt_section
-from src.analysis_context_pack_overview import render_analysis_context_pack_overview
+from src.analysis_context_pack_overview import render_analysis_context_pack_overview, with_agent_news
 from src.market_phase_summary import MARKET_PHASE_SUMMARY_KEY, render_market_phase_summary
 from src.daily_market_context_guardrail import apply_daily_market_context_guardrail
 from src.agent.agents.base_agent import coerce_finite_float
@@ -135,8 +135,17 @@ _CN_SHARES_PER_LOT = 100
 _CN_DAILY_SHARE_SOURCES = frozenset({"TushareFetcher", "TencentFetcher", "YfinanceFetcher"})
 
 
+def _has_postmarket_daily_bar(phase: dict | None, bar_date: Any) -> bool:
+    """Keep the stored session bar once the market has closed."""
+    return bool(
+        phase and phase.get("phase") == "postmarket"
+        and phase.get("session_date")
+        and str(bar_date)[:10] == str(phase["session_date"])[:10]
+    )
+
+
 def _cn_daily_volume_in_shares(bar: dict[str, Any]) -> float | None:
-    """Resolve persisted daily volume units for a Tencent quote overlay."""
+    """Resolve A-share volume using known units or turnover and price bounds."""
     volume = safe_float(bar.get("volume"))
     if volume is None or not math.isfinite(volume) or volume < 0:
         return None
@@ -165,6 +174,16 @@ def _cn_daily_volume_in_shares(bar: dict[str, Any]) -> float | None:
     if fits_shares == fits_lots:
         return None
     return volume if fits_shares else volume * _CN_SHARES_PER_LOT
+
+
+def _technical_volume(quote: Any, market: str, source: str) -> float | None:
+    volume = getattr(quote, "volume", None)
+    if market == "cn" and source == RealtimeSource.TUSHARE.value:
+        # Tushare's two quote paths share a source label but can differ in units.
+        return _cn_daily_volume_in_shares({
+            key: getattr(quote, key, None) for key in ("volume", "amount", "low", "high")
+        })
+    return volume
 
 
 class _DaemonThreadStockExecutor:
@@ -944,7 +963,8 @@ class StockAnalysisPipeline:
                     # Issue #234: Augment with realtime for intraday MA calculation
                     if self.config.enable_realtime_quote and realtime_quote:
                         df = self._augment_historical_with_realtime(
-                            df, realtime_quote, code, market=market
+                            df, realtime_quote, code, market=market,
+                            market_phase_context=market_phase_context_dict,
                         )
                     trend_result = self.trend_analyzer.analyze(df, code)
                     logger.info(
@@ -1443,13 +1463,17 @@ class StockAnalysisPipeline:
 
         # Issue #234：盘中分析使用实时 OHLC 与趋势 MA 覆盖 today。
         # 防护条件：trend_result.ma5 > 0 表示 MA 计算已成功且数据量充足。
-        if realtime_quote and trend_result and trend_result.ma5 > 0:
+        stored_bar = enhanced.get("today") or {}
+        if (
+            realtime_quote and trend_result and trend_result.ma5 > 0
+            and not _has_postmarket_daily_bar(market_phase_context, stored_bar.get("date"))
+        ):
             price = getattr(realtime_quote, 'price', None)
             if price is not None and price > 0:
                 yesterday_close = None
                 if enhanced.get('yesterday') and isinstance(enhanced['yesterday'], dict):
                     yesterday_close = enhanced['yesterday'].get('close')
-                orig_today = enhanced.get('today') or {}
+                orig_today = stored_bar
                 market_code = get_market_for_stock(normalize_stock_code(enhanced.get('code', '')))
                 market_now = get_market_now(market_code)
                 market_today = market_now.date().isoformat()
@@ -1478,7 +1502,7 @@ class StockAnalysisPipeline:
                 ) or yesterday_close or orig_today.get('open') or price
                 high_p = getattr(realtime_quote, 'high', None) or price
                 low_p = getattr(realtime_quote, 'low', None) or price
-                vol = getattr(realtime_quote, 'volume', None)
+                vol = _technical_volume(realtime_quote, market_code, source_name)
                 amt = getattr(realtime_quote, 'amount', None)
                 pct = getattr(realtime_quote, 'change_pct', None)
                 fetched_at = getattr(realtime_quote, 'fetched_at', None)
@@ -1546,11 +1570,13 @@ class StockAnalysisPipeline:
                     except (TypeError, ValueError):
                         pass
                 yesterday = enhanced.get('yesterday')
-                tencent_cn = market_code == 'cn' and source_name == RealtimeSource.TENCENT.value
-                if tencent_cn:
+                compare_shares = market_code == 'cn' and source_name in (
+                    RealtimeSource.TENCENT.value, RealtimeSource.TUSHARE.value,
+                )
+                if compare_shares:
                     enhanced.pop('volume_change_ratio', None)
                 if vol is not None and isinstance(yesterday, dict):
-                    if tencent_cn:
+                    if compare_shares:
                         quote_session = session_date if session_started else orig_today_date
                         yesterday_date = str(yesterday.get('date') or '')[:10]
                         yv = (
@@ -2129,6 +2155,47 @@ class StockAnalysisPipeline:
                     social_evidence_context,
                     persisted_intelligence_context,
                 )
+            captured_news_responses = (
+                news_evidence.captured_responses if news_evidence is not None else []
+            )
+            matching_news_responses = [
+                captured
+                for captured in captured_news_responses
+                if self._captured_news_matches_subject(
+                    captured,
+                    code=code,
+                    analysis_target=analysis_target,
+                )
+            ]
+            # Keep the report bound to the actual tool evidence, even when URL
+            # deduplication associates a news row with a different query.
+            if result is not None and (matching_news_responses or not captured_news_responses):
+                result.agent_news_items = []
+                seen_urls = set()
+                providers = []
+                for captured in matching_news_responses:
+                    if not getattr(captured.response, "success", False):
+                        continue
+                    for item in captured.response.results or []:
+                        url = str(getattr(item, "url", "") or "").strip()
+                        title = str(getattr(item, "title", "") or "").strip()
+                        key = url or title
+                        if not key or key in seen_urls:
+                            continue
+                        seen_urls.add(key)
+                        provider = getattr(captured.response, "provider", None)
+                        if isinstance(provider, str) and provider and provider not in providers:
+                            providers.append(provider)
+                        result.agent_news_items.append({
+                            "title": title,
+                            "url": url,
+                            "snippet": str(getattr(item, "snippet", "") or "")[:200],
+                        })
+                if result.agent_news_items:
+                    result.search_performed = True
+                    analysis_context_pack_overview = with_agent_news(
+                        analysis_context_pack_overview, len(result.agent_news_items), ", ".join(providers)
+                    )
             record_llm_run(
                 success=bool(result and getattr(result, "success", True)),
                 model=getattr(result, "model_used", None) if result else getattr(agent_result, "model", None),
@@ -2315,36 +2382,6 @@ class StockAnalysisPipeline:
             resolved_stock_name = result.name if result and result.name else stock_name
 
             # 保存新闻情报到数据库（仅复用与当前分析标的匹配的 Agent 捕获响应，避免跨标的污染或重复检索）
-            captured_news_responses = (
-                news_evidence.captured_responses if news_evidence is not None else []
-            )
-            matching_news_responses = [
-                captured
-                for captured in captured_news_responses
-                if self._captured_news_matches_subject(
-                    captured,
-                    code=code,
-                    analysis_target=analysis_target,
-                )
-            ]
-            # Keep the report bound to the actual tool evidence, even when URL
-            # deduplication associates a news row with a different query.
-            if result is not None and (matching_news_responses or not captured_news_responses):
-                result.agent_news_items = []
-                seen_urls = set()
-                for captured in matching_news_responses:
-                    for item in captured.response.results:
-                        url = str(getattr(item, "url", "") or "")
-                        title = str(getattr(item, "title", "") or "")
-                        key = url or title
-                        if not key or key in seen_urls:
-                            continue
-                        seen_urls.add(key)
-                        result.agent_news_items.append({
-                            "title": title,
-                            "url": url,
-                            "snippet": str(getattr(item, "snippet", "") or "")[:200],
-                        })
             reused_items = 0
             if matching_news_responses:
                 try:
@@ -2430,6 +2467,7 @@ class StockAnalysisPipeline:
                             "stock_name": resolved_stock_name,
                         },
                         news_content=initial_context.get("news_context"),
+                        news_result_count=len(result.agent_news_items) if result.agent_news_items else None,
                         realtime_quote=realtime_quote,
                         chip_data=chip_data,
                         analysis_context_pack_overview=analysis_context_pack_overview,
@@ -3525,6 +3563,7 @@ class StockAnalysisPipeline:
         realtime_quote: Any,
         code: str,
         market: Optional[str] = None,
+        market_phase_context: Optional[dict] = None,
     ) -> pd.DataFrame:
         """
         使用当日实时行情补齐历史 OHLCV，用于盘中 MA 计算。
@@ -3556,22 +3595,28 @@ class StockAnalysisPipeline:
             last_val.date() if hasattr(last_val, 'date') else
             (last_val if isinstance(last_val, date) else pd.Timestamp(last_val).date())
         )
+        if _has_postmarket_daily_bar(market_phase_context, last_date):
+            return df
         yesterday_close = float(df.iloc[-1]['close']) if len(df) > 0 else price
         open_p = getattr(realtime_quote, 'open_price', None) or getattr(
             realtime_quote, 'pre_close', None
         ) or yesterday_close
         high_p = getattr(realtime_quote, 'high', None) or price
         low_p = getattr(realtime_quote, 'low', None) or price
-        vol = getattr(realtime_quote, 'volume', None) or 0
+        source = getattr(realtime_quote, "source", None)
+        source_name = getattr(source, "value", source)
+        vol = _technical_volume(realtime_quote, market, source_name)
         amt = getattr(realtime_quote, 'amount', None)
         pct = getattr(realtime_quote, 'change_pct', None)
 
-        source = getattr(realtime_quote, 'source', None)
         volume_unverified = False
-        if (
+        if market == 'cn' and source_name == RealtimeSource.TUSHARE.value and not vol:
+            volume_unverified = True
+            df = df.assign(volume=0.0)
+        elif (
             market == 'cn'
             and vol
-            and getattr(source, 'value', source) == RealtimeSource.TENCENT.value
+            and source_name in (RealtimeSource.TENCENT.value, RealtimeSource.TUSHARE.value)
             and {'data_source', 'volume'}.issubset(df.columns)
         ):
             # Today's bar will be replaced by the quote. Only normalize the retained history.
@@ -3615,7 +3660,7 @@ class StockAnalysisPipeline:
                 'high': high_p,
                 'low': low_p,
                 'close': price,
-                'volume': vol,
+                'volume': vol or 0,
                 'amount': amt if amt is not None else 0,
                 'pct_chg': pct if pct is not None else 0,
             }

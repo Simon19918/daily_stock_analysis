@@ -291,6 +291,7 @@ def _build_technical_block(
         AnalysisContextBlock(
             status=block_status,
             items=items,
+            source=_realtime_overlay_source(artifacts.enhanced_context),
             warnings=warnings,
             metadata={
                 key: value

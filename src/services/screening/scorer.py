@@ -96,6 +96,15 @@ def compute_screen_scores(df: pd.DataFrame, config: ScreeningConfig) -> pd.DataF
     """
     result = df.copy()
     factors = _compute_factor_scores(result, config)
+    # The snapshot shortlist is formed before daily features exist.
+    blend = float(config.scoring_profile.get("trend_blend", 0))
+    if blend and "relative_strength" in result:
+        strength = pd.to_numeric(result["relative_strength"], errors="coerce")
+        aligned = result["strict_ma_bullish"].astype("Float64") * 100
+        momentum = (50 + 2.5 * pd.to_numeric(result["multi_momentum"], errors="coerce")).clip(0, 100)
+        long_term = (50 + 1.25 * pd.to_numeric(result["change_60d"], errors="coerce")).clip(0, 100)
+        result["trend_score"] = ((strength + aligned + momentum + long_term) / 4).round(4)
+        factors["momentum"] = (1 - blend) * factors["momentum"] + blend * result["trend_score"]
     for name, series in factors.items():
         result[_FACTOR_COLUMNS[name]] = series.round(4)
 
@@ -144,7 +153,7 @@ def _compute_factor_scores(df: pd.DataFrame, config: ScreeningConfig | None = No
     config = config or ScreeningConfig()
     profile = _scoring_profile(config)
     return {
-        "value": _compute_value_score(df),
+        "value": _compute_value_score(df, float(config.scoring_profile.get("industry_value_weight", 0))),
         "liquidity": _compute_liquidity_score(df),
         "momentum": _compute_momentum_score(df, profile),
         "reversal": _compute_reversal_score(df, profile),
@@ -193,17 +202,30 @@ def _compute_tech_score(df: pd.DataFrame) -> pd.Series:
     return (factors["momentum"] * 0.55 + factors["activity"] * 0.45).clip(0, 100)
 
 
-def _compute_value_score(df: pd.DataFrame) -> pd.Series:
+def _compute_value_score(df: pd.DataFrame, peer_weight: float = 0.0) -> pd.Series:
+    if "_universe_value" in df:
+        return df["_universe_value"]
+
+    def valuation_rank(values: pd.Series) -> pd.Series:
+        market = _rank_score(values, lower_is_better=True, na_score=25)
+        if not peer_weight or "industry" not in df:
+            return market
+        industry = df["industry"].fillna("").astype(str).str.strip()
+        peers = values.groupby(industry)
+        usable = industry.ne("") & values.notna() & peers.transform("count").ge(5)
+        local = peers.rank(ascending=False, pct=True) * 100
+        return market.where(~usable, market * (1 - peer_weight) + local * peer_weight)
+
     score = pd.Series(50.0, index=df.index)
 
     if "pe_ratio" in df.columns:
         pe = pd.to_numeric(df["pe_ratio"], errors="coerce")
-        pe_score = _rank_score(pe.where((pe > 0) & (pe < 500)), lower_is_better=True, na_score=25)
+        pe_score = valuation_rank(pe.where((pe > 0) & (pe < 500)))
         score = score * 0.35 + pe_score * 0.65
 
     if "pb_ratio" in df.columns:
         pb = pd.to_numeric(df["pb_ratio"], errors="coerce")
-        pb_score = _rank_score(pb.where((pb > 0) & (pb < 50)), lower_is_better=True, na_score=25)
+        pb_score = valuation_rank(pb.where((pb > 0) & (pb < 50)))
         score = score * 0.55 + pb_score * 0.45
 
     return score.clip(0, 100)

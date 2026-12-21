@@ -109,6 +109,7 @@ _PROVIDER_DEFINITIONS: Sequence[_ProviderDefinition] = (
             "quote.realtime": ("cn",),
             "kline.daily": ("cn", "hk"),
             "market.overview": ("cn",),
+            "financial.snapshot": ("cn",),
         },
     ),
     _ProviderDefinition(
@@ -832,7 +833,7 @@ class DataCapabilityService:
             else ["yfinance"]
         )
         return {
-            "cn": {"providers": ["akshare"], "warnings": []},
+            "cn": {"providers": ["tushare", "akshare"], "warnings": []},
             "hk": {"providers": hk_providers, "warnings": []},
             "us": {"providers": ["yfinance"], "warnings": []},
             "jp": {"providers": ["yfinance"], "warnings": []},

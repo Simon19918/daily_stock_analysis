@@ -1989,6 +1989,40 @@ class ScreeningOpportunitiesApiTestCase(unittest.TestCase):
             screening_service._sina_constituents(["ABC"])
             self.assertEqual(fetch.call_args.kwargs["sector"], "new")
 
+    def test_enhanced_shortlist_limits_respect_explicit_output_budget(self) -> None:
+        config = self._config(enabled=True)
+        for override, expected in [("", 6144), ("3072", 3072)]:
+            with (
+                patch.dict(os.environ, {"LLM_MAX_TOKENS": override, "LLM_CANDIDATE_MULTIPLIER": "",
+                                        "LLM_MAX_CANDIDATES": ""}),
+                patch.object(screening_service, "run_screening_pipeline") as run,
+            ):
+                screening_service._call_screening_screen("balanced_alpha", "cn", 3, config)
+                effective = run.call_args.kwargs["config"]
+                self.assertEqual(effective.llm_max_tokens, expected)
+                self.assertEqual(effective.llm_candidate_multiplier, 4)
+                self.assertEqual(effective.llm_max_candidates, 12)
+
+    def test_screen_heat_uses_confirmed_members_and_rejects_expired_cache(self) -> None:
+        snapshot = {
+            "cached_at": screening_service._utc_now_iso(),
+            "hotspots": [
+                {"topic": "甲", "heat_score": 70},
+                {"topic": "乙", "heat_score": 85},
+                {"topic": "丙", "heat_score": 100, "leaders": ["未确认"]},
+            ],
+        }
+        self.sina_mock.return_value = {
+            "甲": pd.DataFrame({"code": ["000001", "000002"]}),
+            "乙": pd.DataFrame({"code": ["000002"]}),
+        }
+        with patch.object(screening_service, "_load_screening_hotspot_cache", return_value=snapshot):
+            heat, _ = screening_service._screening_member_heat()
+            self.assertEqual(heat, {"000001": 70, "000002": 85})
+            snapshot["cached_at"] = "2000-01-01T00:00:00Z"
+            self.assertEqual(screening_service._screening_member_heat()[0], {})
+            self.sina_mock.assert_called_once()
+
     def test_sina_dynamic_boards_and_constituent_quality(self) -> None:
         boards = {
             "地域板块": pd.DataFrame({"name": ["浙江省"], "code": ["diyu_987"]}),

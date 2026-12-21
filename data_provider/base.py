@@ -30,6 +30,7 @@ from src.core.stock_execution_context import (
     get_current_stock_cancellation,
     is_current_stock_cancelled,
     raise_if_stock_cancelled,
+    stock_child_thread_pool,
     track_stock_worker_abandonment,
 )
 from src.data.stock_index_loader import get_index_stock_name
@@ -722,6 +723,7 @@ class DataFetcherManager:
         self._fetcher_call_locks_lock = RLock()
         self._stock_name_cache: Dict[str, str] = {}
         self._stock_name_cache_lock = RLock()
+        self._qt_sectors = None
         
         if fetchers:
             # 按优先级排序
@@ -730,6 +732,13 @@ class DataFetcherManager:
         else:
             # 默认数据源将在首次使用时延迟加载
             self._init_default_fetchers()
+        if fetchers is None:
+            from src.config import get_config
+            from .qt_sector import QtSectorReader
+
+            env_file = getattr(get_config(), "qt_sector_env_file", None)
+            if isinstance(env_file, str) and env_file.strip():
+                self._qt_sectors = QtSectorReader(env_file.strip(), self._get_fetcher_by_name("TushareFetcher"))
         self._fundamental_adapter = AkshareFundamentalAdapter()
         self._yfinance_fundamental_adapter = YfinanceFundamentalAdapter()
         self._futu_fundamental_fetcher = None
@@ -3402,6 +3411,8 @@ class DataFetcherManager:
         stock_code = normalize_stock_code(stock_code)
         if _market_tag(stock_code) != "cn":
             return []
+        local = getattr(self, "_qt_sectors", None)
+        industry = local.industry(stock_code) if local and not _is_etf_code(stock_code) else None
         candidate_fetchers = [
             fetcher
             for fetcher in self._fetchers
@@ -3434,6 +3445,8 @@ class DataFetcherManager:
                         record_count=len(boards),
                     )
                     logger.info(f"[{fetcher.name}] fetched belong boards: {stock_code}, count={len(boards)}")
+                    if industry and all(item.get("name") != industry["name"] for item in boards):
+                        boards.append(industry)
                     return boards
                 record_provider_run(
                     data_type="belong_boards",
@@ -3460,7 +3473,7 @@ class DataFetcherManager:
                 )
                 logger.debug(f"[{fetcher.name}] failed to fetch belong boards: {e}")
                 continue
-        return []
+        return [industry] if industry else []
 
     def prefetch_stock_names(self, stock_codes: List[str], use_bulk: bool = False) -> None:
         """
@@ -4659,7 +4672,22 @@ class DataFetcherManager:
             nonlocal remaining_seconds
             remaining_seconds = max(0.0, remaining_seconds - consumed_ms / 1000.0)
 
+        use_pro = (
+            getattr(config, "tushare_token", None) and not is_etf
+            and stock_code.isdigit() and len(stock_code) == 6
+        )
+        fetcher = self._get_fetcher_by_name("TushareFetcher") if use_pro else None
+        # Daily top_list calls are independent of valuation and the financial statements.
+        dragon_future = None
         valuation_timeout = min(fetch_timeout, remaining_seconds)
+        if fetcher and valuation_timeout > 0:
+            pool = stock_child_thread_pool(1, "fundamental-dragon-tiger")
+            try:
+                dragon_future = pool.submit(
+                    self.get_dragon_tiger_context, stock_code, budget_seconds=valuation_timeout,
+                )
+            finally:
+                pool.shutdown(wait=False)
         if realtime_quote is not _REALTIME_QUOTE_UNSET:
             quote_payload, valuation_err, valuation_ms = realtime_quote, None, 0
         elif valuation_timeout > 0:
@@ -4678,48 +4706,88 @@ class DataFetcherManager:
             "total_mv": getattr(quote_payload, "total_mv", None) if quote_payload else None,
             "circ_mv": getattr(quote_payload, "circ_mv", None) if quote_payload else None,
         }
+        primary = {}
+        if fetcher and remaining_seconds > 0 and fetch_timeout > 0:
+            from .tushare_fundamental_adapter import get_tushare_fundamentals
+
+            started = time.monotonic()
+            primary = get_tushare_fundamentals(
+                fetcher, stock_code, market_today, min(fetch_timeout, remaining_seconds * 0.65),
+                self._run_with_timeout,
+            )
+            _consume_budget(int((time.monotonic() - started) * 1000))
+
+        daily = primary.get("valuation", {})
+        valuation_payload.update(daily)
         valuation_status = self._infer_block_status(
-            valuation_payload,
-            "partial" if quote_payload is not None else "not_supported",
+            valuation_payload, "partial" if quote_payload is not None else "not_supported",
         )
         if valuation_status == "partial" and valuation_err and not self._has_meaningful_payload(valuation_payload):
             valuation_status = "failed"
+        valuation_chain = primary.get("valuation_chain", [])
+        valuation_errors = primary.get("valuation_errors", [])
+        if valuation_err and len(daily) < len(valuation_payload):
+            valuation_errors.append(valuation_err)
+        if len(daily) < len(valuation_payload):
+            quote_fields = {key: value for key, value in valuation_payload.items() if key not in daily}
+            quote_source = {"provider": "realtime_quote", "duration_ms": valuation_ms,
+                            "result": self._infer_block_status(quote_fields, "failed" if valuation_err else "not_supported")}
+            if daily:
+                valuation_chain.append(quote_source)
+            else:
+                valuation_chain.insert(0, quote_source)
         result_ctx["valuation"] = self._build_fundamental_block(
-            valuation_status,
-            valuation_payload,
-            self._normalize_source_chain(
-                [{"provider": "realtime_quote", "result": valuation_status, "duration_ms": valuation_ms}],
-                "realtime_quote",
-                valuation_status,
-                valuation_ms,
-            ),
-            [valuation_err] if valuation_err else [],
+            valuation_status, valuation_payload, valuation_chain, valuation_errors,
         )
 
-        # growth / earnings / institution (one AkShare call)
-        if remaining_seconds <= 0:
-            bundle_status = "failed"
-            bundle_payload: Dict[str, Any] = {}
-            bundle_errors = ["fundamental stage timeout"]
-            bundle_ms = 0
-        else:
-            bundle_timeout = min(fetch_timeout, remaining_seconds)
-            bundle_payload, bundle_err_msg, bundle_ms = self._run_with_retry(
-                lambda: self._call_fundamental_bundle(stock_code, reference_date=market_today),
-                bundle_timeout,
-                "fundamental_bundle",
-                quarantine_key=("akshare", "fundamental_bundle"),
-            )
-            _consume_budget(bundle_ms)
-            if not isinstance(bundle_payload, dict):
-                bundle_status = "failed"
-                bundle_payload = {}
-                bundle_errors = ["fundamental_bundle failed"]
-                if bundle_err_msg:
-                    bundle_errors.append(bundle_err_msg)
+        # Keep completed Pro results even if the independent AkShare fallback times out.
+        bundle_payload = primary or {}
+        bundle_ms = 0
+        bundle_errors = []
+        blocks = ("growth", "earnings", "institution")
+        if (not primary or primary["errors"] or not primary["growth"]
+                or not primary["institution"] or not primary["earnings"].get("financial_report")):
+            if remaining_seconds <= 0:
+                bundle_errors.append("fundamental stage timeout")
             else:
-                bundle_status = str(bundle_payload.get("status", "not_supported"))
-                bundle_errors = [bundle_err_msg] if bundle_err_msg else []
+                bundle_timeout = min(fetch_timeout, remaining_seconds)
+                if primary and any(primary[key] for key in blocks):
+                    bundle_timeout = min(bundle_timeout, remaining_seconds / 2)
+                backup, err, bundle_ms = self._run_with_retry(
+                    lambda: self._call_fundamental_bundle(stock_code, reference_date=market_today),
+                    bundle_timeout, "fundamental_bundle", quarantine_key=("akshare", "fundamental_bundle"),
+                )
+                _consume_budget(bundle_ms)
+                if not isinstance(backup, dict):
+                    bundle_errors.append("fundamental_bundle failed")
+                    if err:
+                        bundle_errors.append(err)
+                elif not primary:
+                    bundle_payload = backup
+                else:
+                    primary["errors"].extend(backup.get("errors") or [])
+                    backup_chain = backup.get("source_chain") or []
+                    if any(primary[key] for key in blocks):
+                        primary["source_chain"].extend(backup_chain)
+                    else:
+                        primary["source_chain"] = [*backup_chain, *primary["source_chain"]]
+                        primary["status"] = backup.get("status", "partial")
+                    for key in blocks:
+                        fields = backup.get(key)
+                        if not isinstance(fields, dict):
+                            continue
+                        for field, value in fields.items():
+                            if field == "financial_report" and field in primary[key] and isinstance(value, dict):
+                                report = primary[key][field]
+                                if report.get("report_date") == value.get("report_date"):
+                                    for name, item in value.items():
+                                        if report.get(name) is None:
+                                            report[name] = item
+                            else:
+                                primary[key].setdefault(field, value)
+        bundle_status = str(bundle_payload.get("status", "failed" if bundle_errors else "not_supported"))
+        if bundle_errors and not any(bundle_payload.get(key) for key in blocks):
+            bundle_status = "failed"
 
         bundle_chain = self._normalize_source_chain(
             bundle_payload.get("source_chain", []),
@@ -4844,10 +4912,17 @@ class DataFetcherManager:
 
             dragon_tiger_budget = min(fetch_timeout, remaining_seconds)
             dragon_tiger_start = time.time()
-            result_ctx["dragon_tiger"] = self.get_dragon_tiger_context(
-                stock_code,
-                budget_seconds=dragon_tiger_budget,
-            )
+            if dragon_future is None:
+                result_ctx["dragon_tiger"] = self.get_dragon_tiger_context(
+                    stock_code, budget_seconds=dragon_tiger_budget,
+                )
+            else:
+                try:
+                    result_ctx["dragon_tiger"] = dragon_future.result(timeout=dragon_tiger_budget)
+                except TimeoutError:
+                    result_ctx["dragon_tiger"] = self._build_fundamental_block(
+                        "failed", {}, [], ["fundamental stage timeout"],
+                    )
             _consume_budget(int((time.time() - dragon_tiger_start) * 1000))
 
             result_ctx["boards"] = self.get_board_context(
@@ -4975,6 +5050,50 @@ class DataFetcherManager:
                 [{"provider": "fundamental_pipeline", "result": "failed", "duration_ms": 0}],
                 ["fundamental stage timeout"],
             )
+        # Protect a successful stock flow from slow or unavailable sector rankings.
+        pro_error = None
+        if getattr(config, "tushare_token", None) and stock_code.isdigit() and len(stock_code) == 6:
+            fetcher = self._get_fetcher_by_name("TushareFetcher")
+            if fetcher:
+                from .tushare_fundamental_adapter import get_tushare_stock_flow
+
+                flow, error, elapsed = self._run_with_timeout(
+                    lambda: get_tushare_stock_flow(fetcher, stock_code),
+                    timeout * 0.6, "tushare.moneyflow", quarantine_key=("tushare", "moneyflow"),
+                )
+                timeout = max(0.0, timeout - elapsed / 1000)
+                if flow:
+                    sectors, sector_error, sector_ms = self._run_with_timeout(
+                        self._fundamental_adapter.get_sector_capital_flow,
+                        timeout / 2, "sector_capital_flow", quarantine_key=("akshare", "sector_capital_flow"),
+                    )
+                    sectors = sectors or {}
+                    chain = [{"provider": "tushare.moneyflow", "result": "ok", "duration_ms": elapsed}]
+                    if sectors.get("source_chain"):
+                        chain.extend(self._normalize_source_chain(
+                            sectors["source_chain"], "sector_capital_flow", "ok", sector_ms,
+                        ))
+                    errors = list(sectors.get("errors", []))
+                    if sector_error:
+                        reason = "timeout" if "timeout" in sector_error.lower() else "failed"
+                        errors.append(f"sector_capital_flow {reason}")
+                    return self._build_fundamental_block(
+                        "ok",
+                        {
+                            "stock_flow": flow,
+                            "sector_rankings": sectors.get("sector_rankings", {"top": [], "bottom": []}),
+                        },
+                        chain, errors,
+                    )
+                from .tushare_fetcher import is_tushare_permission_message
+
+                if is_tushare_permission_message(str(error)):
+                    pro_error = "tushare.moneyflow: permission denied"
+                elif "timeout" in str(error).lower():
+                    pro_error = "tushare.moneyflow: timeout"
+                else:
+                    pro_error = "tushare.moneyflow: missing or invalid data"
+
         # 主适配器（akshare/东财）在存在补充数据源时只分配部分预算；东财被限流时重试会耗尽
         # 全部预算，预留余量给实现了 get_capital_flow 的补充数据源（如妙想）。
         # 无补充数据源时保持原有全额预算，不影响未配置 MX_APIKEY 的部署。
@@ -5013,6 +5132,8 @@ class DataFetcherManager:
         has_sector_rankings = bool(sector_rankings.get("top")) or bool(sector_rankings.get("bottom"))
         adapter_status = str(payload.get("status", "not_supported"))
         merged_errors = list(payload.get("errors", []))
+        if pro_error:
+            merged_errors.insert(0, pro_error)
         if err and err not in merged_errors:
             merged_errors.append(err)
         if adapter_status == "failed" and not has_stock_flow and not has_sector_rankings:
@@ -5067,6 +5188,29 @@ class DataFetcherManager:
                 [{"provider": "fundamental_pipeline", "result": "failed", "duration_ms": 0}],
                 ["fundamental stage timeout"],
             )
+        errors = []
+        if getattr(config, "tushare_token", None) and stock_code.isdigit() and len(stock_code) == 6:
+            fetcher = self._get_fetcher_by_name("TushareFetcher")
+            if fetcher:
+                from .tushare_fetcher import is_tushare_permission_message
+
+                budget = timeout * 0.65
+                deadline = time.monotonic() + budget
+                primary, error, elapsed = self._run_with_timeout(
+                    lambda: fetcher.get_dragon_tiger_flag(stock_code, deadline),
+                    budget, "tushare.top_list", quarantine_key=("tushare", "top_list"),
+                )
+                if isinstance(primary, dict) and primary.get("status") == "ok":
+                    return self._build_fundamental_block(
+                        "ok", {key: primary[key] for key in ("is_on_list", "recent_count", "latest_date")},
+                        self._normalize_source_chain(primary["source_chain"], "tushare.top_list", "ok", elapsed),
+                    )
+                timeout = max(0.0, timeout - elapsed / 1000)
+                reason = "timeout" if "timeout" in str(error).lower() else "incomplete daily lists"
+                if is_tushare_permission_message(str(error)):
+                    reason = "permission denied"
+                errors.append(f"tushare.top_list: {reason}")
+
         payload, err, cost_ms = self._run_with_retry(
             lambda: self._fundamental_adapter.get_dragon_tiger_flag(stock_code),
             timeout,
@@ -5078,7 +5222,13 @@ class DataFetcherManager:
                 "failed",
                 {},
                 [{"provider": "fundamental_pipeline", "result": "failed", "duration_ms": cost_ms}],
-                [err or "dragon_tiger failed"],
+                errors + [err or "dragon_tiger failed"],
+            )
+        errors.extend(payload.get("errors", []))
+        if payload.get("status") == "failed":
+            return self._build_fundamental_block(
+                "failed", {}, self._normalize_source_chain(payload.get("source_chain"), "dragon_tiger", "failed", cost_ms),
+                errors,
             )
         return self._build_fundamental_block(
             (payload.get("status") if isinstance(payload.get("status"), str) else "partial"),
@@ -5093,7 +5243,7 @@ class DataFetcherManager:
                 str(payload.get("status", "ok")),
                 cost_ms,
             ),
-            list(payload.get("errors", [])) + ([err] if err else []),
+            errors + ([err] if err else []),
         )
 
     def get_board_context(self, stock_code: str, budget_seconds: Optional[float] = None) -> Dict[str, Any]:
@@ -5162,8 +5312,9 @@ class DataFetcherManager:
             source_chain: List[Dict[str, Any]] = []
             last_error = ""
 
-            # 直接遍历管理器已经按 priority 排好序的数据源列表
-            for fetcher in self._fetchers:
+            local = getattr(self, "_qt_sectors", None)
+            candidates = [local, *self._fetchers] if local else self._fetchers
+            for fetcher in candidates:
                 if not hasattr(fetcher, 'get_sector_rankings'):
                     continue
 
@@ -5209,7 +5360,7 @@ class DataFetcherManager:
 
     def get_sector_rankings(self, n: int = 5) -> Tuple[List[Dict], List[Dict]]:
         """获取板块涨跌榜（自动切换数据源）"""
-        # 按需求固定回退顺序：Akshare(EM) -> Akshare(Sina) -> Tushare -> Efinance
+        # Local published rankings take precedence when configured and complete.
         top, bottom, source_chain, last_error = self._get_sector_rankings_with_meta(n)
         if top or bottom:
             return top, bottom

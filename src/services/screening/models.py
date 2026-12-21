@@ -24,8 +24,11 @@ class HardFilterConfig:
     turnover_rate_min: float | None = None
     change_pct_min: float | None = None
     change_pct_max: float | None = None
+    relative_strength_min: float | None = None
+    multi_momentum_min: float | None = None
     change_60d_min: float | None = None
     change_60d_max: float | None = None
+    require_strict_ma_bullish: bool = False
     require_ma_bullish: bool = False
     require_price_above_ma20: bool = False
     signal_score_min: int | None = None
@@ -144,6 +147,11 @@ class Pick:
     board_heat_observations: int | None = None
     board_heat_state: str = ""
     board_heat_summary: str = ""
+    relative_strength: float | None = None
+    multi_momentum: float | None = None
+    change_5d: float | None = None
+    change_20d: float | None = None
+    strict_ma_bullish: bool | None = None
     change_60d: float | None = None
     signal_score: float | None = None
     ma_bullish: bool | None = None
@@ -157,6 +165,8 @@ class Pick:
     pullback_to_ma20_pct: float | None = None
     consolidation_days_20d: int | None = None
     volatility_20d_pct: float | None = None
+    trend_score: float | None = None
+    target_weight: float | None = None
     max_drawdown_20d_pct: float | None = None
     atr_20_pct: float | None = None
     daily_quality_score: float | None = None

@@ -205,6 +205,7 @@ class AnalyzerNewsPromptTestCase(unittest.TestCase):
                     "status": "ok",
                     "data": {
                         "stock_flow": {
+                            "trade_date": "2026-12-18",
                             "main_net_inflow": -1200000,
                             "inflow_5d": -3600000,
                             "inflow_10d": -5200000,
@@ -221,6 +222,7 @@ class AnalyzerNewsPromptTestCase(unittest.TestCase):
         prompt = analyzer._format_prompt(context, "恩捷股份", news_context=None)
 
         self.assertIn("主力资金流向（操作建议过滤器）", prompt)
+        self.assertIn("资金流交易日：2026-12-18", prompt)
         self.assertIn("主力净流入", prompt)
         self.assertIn("-1200000", prompt)
         self.assertIn("接近压力且主力流出时不得追买", prompt)

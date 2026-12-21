@@ -169,6 +169,7 @@ class TestTushareFetcherFollowUps(unittest.TestCase):
             [
                 {
                     "name": "平安银行",
+                    "date": "2026-11-13",
                     "price": "10.94",
                     "pre_close": "10.88",
                     "volume": "1000",
@@ -185,6 +186,7 @@ class TestTushareFetcherFollowUps(unittest.TestCase):
         self.assertIsNotNone(quote)
         self.assertEqual(quote.code, "000001")
         self.assertEqual(quote.name, "平安银行")
+        self.assertEqual(quote.quote_date, "2026-11-13")
         tushare_module.get_realtime_quotes.assert_called_once_with("000001")
 
     @patch.dict(sys.modules, {"tushare": MagicMock()})

@@ -753,6 +753,8 @@ def test_agent_mode_isolates_peer_stock_news_and_reuses_same_stock_news_in_real_
         )
 
     assert result_peer is not None
+    assert next(b for b in result_peer.analysis_context_pack_overview["blocks"]
+                if b["key"] == "news")["status"] == "missing"
     # Fallback search MUST still run for AAPL because MSFT news does not match AAPL.
     pipeline.search_service.search_stock_news.assert_called_once()
     with isolated_db.get_session() as session:
@@ -806,6 +808,13 @@ def test_agent_mode_isolates_peer_stock_news_and_reuses_same_stock_news_in_real_
 
     assert result_reuse is not None
     assert result_reuse.news_result_count == 1
+    assert result_reuse.search_performed
+    overview = result_reuse.analysis_context_pack_overview
+    assert overview["metadata"]["news_result_count"] == 1
+    news_block = next(b for b in overview["blocks"] if b["key"] == "news")
+    assert news_block["status"] == "available"
+    assert news_block["source"] == aapl_tool_resp.provider
+    assert result_reuse.diagnostic_context_snapshot["news_result_count"] == 1
     from src.services.history_service import HistoryService
 
     snapshot, is_input = HistoryService(db_manager=isolated_db).resolve_news_with_source("q-aapl-reuse-check")

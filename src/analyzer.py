@@ -5389,6 +5389,10 @@ Output strictly in the following JSON format. This is a complete Decision Dashbo
                 for item in bottom_sectors[:3]
                 if isinstance(item, dict) and str(item.get("name", "")).strip()
             ) or "N/A"
+            if stock_flow.get("trade_date"):
+                trade_date = stock_flow["trade_date"]
+                prompt += (f"\nCapital flow trading date: {trade_date} (CNY)\n" if english
+                           else f"\n资金流交易日：{trade_date}（单位：元）\n")
             if english:
                 prompt += f"""
 ### Main Capital Flow (operation advice filter)

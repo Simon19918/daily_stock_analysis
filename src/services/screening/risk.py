@@ -5,7 +5,19 @@
 
 from __future__ import annotations
 
+import math
+
 from src.services.screening.models import Pick
+
+
+def position_weight(volatility_pct: float | None, target_pct: float, slots: int) -> float:
+    """Unlevered fraction of starting equity per slot, using signal-day annualized vol."""
+    if not math.isfinite(target_pct) or target_pct <= 0 or slots < 1:
+        raise ValueError("Expected positive volatility budget and slot count")
+    if volatility_pct is None or not math.isfinite(volatility_pct) or volatility_pct <= 0:
+        return 0.0
+    return min(1.0, target_pct / volatility_pct) / slots
+
 
 _DEFAULT_RISK_PROFILE = {
     "chase_change_pct": 8.0,

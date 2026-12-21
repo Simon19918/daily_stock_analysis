@@ -28,4 +28,5 @@ exclude_dirs = ["tests", "test_*.py"]
 skips = ["B101"]  # assert 语句在测试中是允许的
 
 [dependency-groups]
+qt-sector = ["PyMySQL[rsa]>=1.1.2,<2"]
 test = ["pytest>=8,<10"]
