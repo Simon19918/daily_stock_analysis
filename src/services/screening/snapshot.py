@@ -12,7 +12,7 @@ import json
 import random
 import threading
 import time
-from datetime import date, datetime, timezone, timedelta
+from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
 import pandas as pd
@@ -31,7 +31,6 @@ from src.services.screening.source_guard import call_with_timeout, parse_source_
 logger = logging.getLogger(__name__)
 
 _SNAPSHOT_CACHE_VERSION = 1
-_DEFAULT_TUSHARE_HTTP_URL = "http://api.waditu.com"
 _EM_REQUEST_MIN_INTERVAL_SECONDS = 1.0
 _EM_REQUEST_JITTER_SECONDS = 0.3
 _SOURCE_HEALTH_FAILURE_THRESHOLD = 3
@@ -187,7 +186,6 @@ def _current_tushare_scope() -> tuple[str, str] | None:
     http_url = (
         get_screening_env_value("TUSHARE_API_URL").strip()
         or get_screening_env_value("TUSHARE_HTTP_URL").strip()
-        or _DEFAULT_TUSHARE_HTTP_URL
     )
     return _build_tushare_token_scope(token, http_url)
 
@@ -673,8 +671,10 @@ def _configure_tushare_client(pro: object, *, token: str) -> None:
     http_url = (
         get_screening_env_value("TUSHARE_API_URL").strip()
         or get_screening_env_value("TUSHARE_HTTP_URL").strip()
-        or _DEFAULT_TUSHARE_HTTP_URL
     )
+    # Preserve the installed SDK endpoint, including its version-specific path.
+    if not http_url:
+        return
     try:
         setattr(pro, "_DataApi__http_url", http_url)
     except Exception:
@@ -682,12 +682,16 @@ def _configure_tushare_client(pro: object, *, token: str) -> None:
 
 
 def _resolve_tushare_trade_date(pro) -> str:
-    """Return the latest open trade date for Tushare requests."""
+    """Return the latest closed A-share session for Tushare daily data."""
     explicit = get_screening_env_value("TUSHARE_TRADE_DATE").strip()
     if explicit:
         return explicit
 
-    end = date.today()
+    from src.core.trading_calendar import get_market_now
+
+    # trade_cal includes scheduled sessions even before the market opens.
+    now = get_market_now("cn")
+    end = now.date() if now.hour >= 15 else now.date() - timedelta(days=1)
     start = end - timedelta(days=30)
     calendar = pro.trade_cal(
         exchange="",

@@ -169,6 +169,8 @@ class SearchToolsPersistenceTest(unittest.TestCase):
             result = _handle_search_stock_news("600519", "贵州茅台")
 
         self.assertFalse(result["success"])
+        self.assertEqual(failed.search_stock_news.call_count, 2)
+        self.assertIn("无法核实", result["evidence_note"])
         db.save_news_intel.assert_not_called()
 
 

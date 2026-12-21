@@ -3895,12 +3895,13 @@ class SearchService:
         log_scope: str,
         keep_unknown: bool = False,
         deduplicate: bool = True,
+        anchor_date: Optional[date] = None,
     ) -> SearchResponse:
         """Hard-filter results by published_date recency and normalize date strings."""
         if not response.success or not response.results:
             return response
 
-        today = datetime.now().date()
+        today = anchor_date or datetime.now().date()
         earliest = today - timedelta(days=max(0, int(search_days) - 1))
         latest = today + timedelta(days=self.FUTURE_TOLERANCE_DAYS)
 
@@ -4245,7 +4246,9 @@ class SearchService:
         stock_code: str,
         stock_name: str,
         max_results: int = 5,
-        focus_keywords: Optional[List[str]] = None
+        focus_keywords: Optional[List[str]] = None,
+        *,
+        agent_cn_news: bool = False,
     ) -> SearchResponse:
         """
         搜索股票相关新闻
@@ -4262,6 +4265,17 @@ class SearchService:
         # 策略窗口优先：ultra_short/short/medium/long = 1/3/7/30 天，
         # 并统一受 NEWS_MAX_AGE_DAYS 上限约束。
         search_days = self._effective_news_window_days()
+        anchor_date = None
+        if agent_cn_news:
+            from src.core.trading_calendar import get_market_now, get_trading_dates
+
+            anchor_date = get_market_now("cn").date()
+            if self.news_strategy_profile == "short" and search_days == 3:
+                sessions = get_trading_dates("cn", anchor_date - timedelta(days=30), anchor_date)
+                if sessions is not None and len(sessions) >= 3:
+                    search_days = (anchor_date - sessions[-3].date()).days + 1
+                else:
+                    logger.warning("CN calendar unavailable; retaining calendar-day news window")
         provider_max_results = self._provider_request_size(max_results)
         prefer_chinese = self._should_prefer_chinese_news(
             stock_code,
@@ -4328,6 +4342,7 @@ class SearchService:
             (
                 f"{query}|target={stock_code}:{stock_name}|"
                 f"news_pref={'zh' if prefer_chinese else 'default'}"
+                + (f"|anchor={anchor_date}" if anchor_date else "")
             ),
             max_results,
             search_days,
@@ -4397,6 +4412,7 @@ class SearchService:
                     max_results=provider_max_results,
                     log_scope=f"{stock_code}:{provider.name}:stock_news",
                     deduplicate=False,
+                    anchor_date=anchor_date,
                 )
                 had_provider_success = had_provider_success or bool(response.success)
 

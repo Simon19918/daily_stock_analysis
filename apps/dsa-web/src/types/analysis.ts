@@ -635,6 +635,7 @@ export interface NewsIntelItem {
 
 /** News response */
 export interface NewsIntelResponse {
+  analysisInput?: boolean;
   total: number;
   items: NewsIntelItem[];
 }

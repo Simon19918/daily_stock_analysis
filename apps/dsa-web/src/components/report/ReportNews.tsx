@@ -35,7 +35,12 @@ const NEWS_SOURCE_TEXT = {
 export const ReportNews: React.FC<ReportNewsProps> = ({ recordId, limit = 8, language = 'zh' }) => {
   const reportLanguage = normalizeReportLanguage(language);
   const text = getReportText(reportLanguage);
-  const sourceText = NEWS_SOURCE_TEXT[reportLanguage];
+  const [analysisInput, setAnalysisInput] = useState(false);
+  const sourceText = analysisInput ? {
+    zh: { sourceLabel: '本次分析检索', sourceHint: '这里显示分析时返回给 AI 的资讯。刷新只重新读取这份记录。' },
+    en: { sourceLabel: 'Analysis search', sourceHint: 'News returned to the AI during analysis. Refresh reloads this snapshot.' },
+    ko: { sourceLabel: '분석 시 검색', sourceHint: '분석 당시 AI에 전달된 뉴스입니다. 새로고침하면 이 기록을 다시 불러옵니다.' },
+  }[reportLanguage] : NEWS_SOURCE_TEXT[reportLanguage];
   const [isLoading, setIsLoading] = useState(false);
   const [items, setItems] = useState<NewsIntelItem[]>([]);
   const [error, setError] = useState<ParsedApiError | null>(null);
@@ -51,6 +56,7 @@ export const ReportNews: React.FC<ReportNewsProps> = ({ recordId, limit = 8, lan
     try {
       const response = await historyApi.getNews(recordId, limit);
       if (requestIdRef.current !== requestId) return;
+      setAnalysisInput(response.analysisInput === true);
       setItems(response.items || []);
     } catch (err) {
       if (requestIdRef.current !== requestId) return;
@@ -64,6 +70,7 @@ export const ReportNews: React.FC<ReportNewsProps> = ({ recordId, limit = 8, lan
 
   useEffect(() => {
     requestIdRef.current += 1;
+    setAnalysisInput(false);
     setItems([]);
     setError(null);
     setIsLoading(false);

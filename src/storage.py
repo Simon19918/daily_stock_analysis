@@ -4009,6 +4009,9 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         生成完整分析结果字典
         """
         data = result.to_dict() if hasattr(result, "to_dict") else {}
+        items = getattr(result, "agent_news_items", None)
+        if isinstance(items, list):
+            data["agent_news_items"] = items
         data.update({
             'data_sources': getattr(result, 'data_sources', ''),
             'raw_response': getattr(result, 'raw_response', None),

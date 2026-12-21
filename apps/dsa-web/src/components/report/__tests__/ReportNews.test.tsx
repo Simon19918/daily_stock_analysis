@@ -42,6 +42,13 @@ describe('ReportNews', () => {
     });
   });
 
+  it('identifies empty analysis snapshots without calling them follow-up searches', async () => {
+    vi.mocked(historyApi.getNews).mockResolvedValue({ total: 0, items: [], analysisInput: true });
+    render(<ReportNews recordId={1} />);
+    expect(await screen.findByText('本次分析检索')).toBeVisible();
+    expect(screen.getByText('暂无相关资讯')).toBeVisible();
+  });
+
   it('renders the empty state when no news exists', async () => {
     vi.mocked(historyApi.getNews).mockResolvedValue({
       total: 0,

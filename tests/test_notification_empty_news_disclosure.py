@@ -512,7 +512,7 @@ class _StubSearchService:
     def format_intel_report(self, intel_results, stock_name):
         return "stub intel report"
 
-    def search_stock_news(self, stock_code, stock_name, max_results=5):
+    def search_stock_news(self, stock_code, stock_name, max_results=5, **kwargs):
         return _StubSearchResponse(self._news_count, success=self._news_success)
 
 

@@ -72,6 +72,8 @@ Windows 长路径支持的适用条件见 [Microsoft Learn](https://learn.micros
 
 ### Q4: 数据获取被限流或返回为空？
 
+A 股选股使用 Tushare 日线快照时，北京时间 15:00 前查询上一交易日，收盘后按交易日历查询最近已收盘的交易日。若当日日线或每日指标尚未发布，系统会提示降级并尝试备用源。显式设置的 `TUSHARE_TRADE_DATE` 优先。
+
 **现象**：日志显示 `熔断器触发` 或数据返回 `None`，或出现 `RemoteDisconnected`、`push2his.eastmoney.com` 连接被关闭等
 
 **原因**：免费数据源（东方财富、新浪等）有反爬机制，短时间大量请求会被限流。
@@ -143,7 +145,7 @@ PROXY_HOST=127.0.0.1
 PROXY_PORT=10809
 ```
 
-> ⚠️ 注意：代理配置仅对本地运行生效，GitHub Actions 环境无需配置代理。
+> ⚠️ 注意：本地通过 `main.py` 或 `uvicorn server:app` 启动时均会应用上述 HTTP 和 HTTPS 代理。修改后需重启服务，GitHub Actions 环境无需配置代理。
 
 ---
 

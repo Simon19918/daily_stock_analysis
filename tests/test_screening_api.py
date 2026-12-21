@@ -86,6 +86,9 @@ class ScreeningOpportunitiesApiTestCase(unittest.TestCase):
         Config.reset_instance()
         self.env_patch = patch.dict(os.environ, {"SCREENING_DATA_DIR": ""}, clear=False)
         self.env_patch.start()
+        self.sina_call = patch.object(screening_service.DsaEastMoneyHotspotProvider, "_query_sina", return_value={})
+        self.addCleanup(self.sina_call.stop)
+        self.sina_mock = self.sina_call.start()
 
     def tearDown(self) -> None:
         self.env_patch.stop()
@@ -1968,6 +1971,76 @@ class ScreeningOpportunitiesApiTestCase(unittest.TestCase):
 
         self.assertEqual(code, "300806")
 
+    def test_sina_suffix_resolution_uses_unique_current_nodes(self) -> None:
+        catalog = {"热门概念": pd.DataFrame({
+            "name": ["ABC概念", "甲", "乙板块", "丙概念", "丙", "丁概念", "丁板块", "戊", "戊"],
+            "code": list("abcdefghi"),
+        })}
+        with patch("akshare.stock_feature.stock_classify_sina.stock_classify_board", return_value=catalog), \
+                patch("akshare.stock_sector_detail", return_value=pd.DataFrame(
+                    [{"code": "000001", "name": "样本", "trade": 10, "changepercent": 0}]
+                )) as fetch:
+            result = screening_service._sina_constituents(
+                ["ａｂｃ", "甲概念", "乙", "丙", "丁", "戊", "AB", "概念"]
+            )
+            self.assertEqual(list(result), ["ａｂｃ", "甲概念", "乙", "丙"])
+            self.assertEqual([c.kwargs["sector"] for c in fetch.call_args_list], list("abce"))
+            catalog["热门概念"].loc[0, "code"] = "new"
+            screening_service._sina_constituents(["ABC"])
+            self.assertEqual(fetch.call_args.kwargs["sector"], "new")
+
+    def test_sina_dynamic_boards_and_constituent_quality(self) -> None:
+        boards = {
+            "地域板块": pd.DataFrame({"name": ["浙江省"], "code": ["diyu_987"]}),
+            "热门概念": pd.DataFrame({"name": ["示例自贸区"], "code": ["chgn_123"]}),
+            "申万三级": pd.DataFrame({"name": ["测试行业"], "code": ["sw3_002"]}),
+        }
+        rows = pd.DataFrame({
+            "code": ["000001", "000001", "000002", "invalid", "000003"],
+            "name": ["甲", "甲", "退市乙", "丙", "丁"],
+            "changepercent": [0, 0, 2, 3, 4], "trade": [4, 4, 5, 6, 0],
+            "amount": [100] * 5, "turnoverratio": [2] * 5,
+        })
+        with patch("akshare.stock_feature.stock_classify_sina.stock_classify_board", return_value=boards), \
+                patch("akshare.stock_sector_detail", return_value=rows) as fetch:
+            result = screening_service._sina_constituents(["浙江板块", "示例自贸", "测试行业", "示例"])
+        self.assertEqual([c.kwargs["sector"] for c in fetch.call_args_list], ["diyu_987", "chgn_123", "sw3_002"])
+        self.assertEqual(result["测试行业"]["code"].tolist(), ["000001"])
+        self.assertEqual(result["浙江板块"].iloc[0]["change_pct"], 0)
+        self.assertEqual(result["示例自贸"].iloc[0]["turnover_rate"], 2)
+        self.assertNotIn("示例", result)
+
+    def test_sina_missing_board_marks_activity_only_fallback(self) -> None:
+        from src.services.screening import hotspot
+
+        provider = screening_service.DsaEastMoneyHotspotProvider()
+        summary = hotspot.HotspotSummary(topic="测试")
+        with patch.object(provider, "_fetch_constituent_sources", return_value=[]), \
+                patch.object(provider, "_find_board_change", return_value={
+                    "板块异动最频繁个股及所属类型-股票代码": "000001",
+                    "板块异动最频繁个股及所属类型-股票名称": "甲",
+                }):
+            stocks = hotspot._load_scored_constituents(provider, "测试", source="industry")
+        hotspot._set_summary_leaders(summary, stocks)
+        self.assertTrue(summary.fallback_used)
+        self.assertIn("live_stocks", summary.missing_fields)
+        self.assertEqual(summary.leader_stocks[0].source, "eastmoney_board_change")
+
+    def test_sina_primary_and_failed_batch_fallback(self) -> None:
+        provider = screening_service.DsaEastMoneyHotspotProvider()
+        frame = pd.DataFrame([{"code": "000001", "name": "甲"}])
+        self.sina_mock.return_value = {"测试": frame}
+        with patch.object(provider, "_fetch_constituent_sources", return_value=[frame]) as backup, \
+                patch.object(provider, "_fallback_constituents", return_value=pd.DataFrame()):
+            provider.prepare_constituents(["测试", "缺失"])
+            self.assertTrue(provider.stock_board_concept_cons_em("测试").equals(frame))
+            backup.assert_not_called()
+            provider.stock_board_industry_cons_em("缺失")
+            self.sina_mock.assert_called_once()
+            self.sina_mock.side_effect = TimeoutError()
+            provider.stock_board_industry_cons_em("超时")
+            self.assertEqual(backup.call_count, 2)
+
     def test_hotspot_provider_routes_akshare_constituents_through_bounded_process(self) -> None:
         provider = screening_service.DsaEastMoneyHotspotProvider()
         constituents = pd.DataFrame([{"代码": "000001", "名称": "平安银行"}])
@@ -2020,11 +2093,12 @@ class ScreeningOpportunitiesApiTestCase(unittest.TestCase):
 
         def record_remaining(value: Any) -> Any:
             observed_timeouts.append(provider._akshare_timeout_seconds())
-            time.sleep(0.005)
+            clock.monotonic.return_value += 0.005
             return value
 
         with (
             patch.dict(os.environ, {"SCREENING_HOTSPOT_CALL_TIMEOUT_SEC": "0.25"}, clear=False),
+            patch.object(screening_service, "time") as clock,
             patch.object(provider, "_find_board_change", side_effect=lambda _topic: record_remaining({})),
             patch.object(provider, "_is_industry_hotspot", side_effect=lambda _topic: record_remaining(False)),
             patch.object(
@@ -2043,6 +2117,8 @@ class ScreeningOpportunitiesApiTestCase(unittest.TestCase):
             patch.object(provider, "_fetch_ths_info", side_effect=lambda _topic: record_remaining({})),
             patch("src.services.screening_service._get_dsa_fetcher_manager") as fetcher_manager,
         ):
+            # Windows monotonic clock resolution may exceed a 5 ms sleep.
+            clock.monotonic.return_value = 100.0
             detail = provider.hotspot_detail("机器人")
 
         self.assertEqual(detail["leader_stocks"][0]["code"], "000001")

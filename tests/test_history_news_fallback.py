@@ -10,6 +10,17 @@ from src.services.history_service import HistoryService
 
 
 class HistoryNewsFallbackTestCase(unittest.TestCase):
+    def test_agent_snapshot_overrides_nearby_news_including_empty(self):
+        from src.storage import DatabaseManager
+
+        svc = HistoryService(db_manager=MagicMock())
+        for items in ([], [{"title": "公告", "snippet": "摘要", "url": "https://example.org"}]):
+            raw = DatabaseManager._build_raw_result(SimpleNamespace(agent_news_items=items))
+            record = SimpleNamespace(raw_result=raw, query_id="run")
+            with patch.object(svc, "_resolve_record", return_value=record):
+                self.assertEqual(svc.resolve_and_get_news("run"), items)
+        svc.db.get_news_intel_by_query_id.assert_not_called()
+
     def test_fallback_filters_by_published_date_window(self) -> None:
         now = datetime.now()
         analysis = SimpleNamespace(code="600519", created_at=now)

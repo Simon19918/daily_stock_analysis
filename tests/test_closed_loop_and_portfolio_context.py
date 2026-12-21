@@ -806,6 +806,11 @@ def test_agent_mode_isolates_peer_stock_news_and_reuses_same_stock_news_in_real_
 
     assert result_reuse is not None
     assert result_reuse.news_result_count == 1
+    from src.services.history_service import HistoryService
+
+    snapshot, is_input = HistoryService(db_manager=isolated_db).resolve_news_with_source("q-aapl-reuse-check")
+    assert is_input
+    assert [item["url"] for item in snapshot] == ["https://example.invalid/aapl-tool-1"]
     pipeline.search_service.search_stock_news.assert_not_called()
     with isolated_db.get_session() as session:
         reused_rows = (

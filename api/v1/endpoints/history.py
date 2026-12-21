@@ -867,7 +867,7 @@ def get_history_news(
     """
     try:
         service = HistoryService(db_manager)
-        items = service.resolve_and_get_news(record_id=record_id, limit=limit)
+        items, analysis_input = service.resolve_news_with_source(record_id=record_id, limit=limit)
 
         response_items = [
             NewsIntelItem(
@@ -879,6 +879,7 @@ def get_history_news(
         ]
 
         return NewsIntelResponse(
+            analysis_input=analysis_input,
             total=len(response_items),
             items=response_items
         )

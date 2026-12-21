@@ -78,6 +78,7 @@ export const historyApi = {
     const data = toCamelCase<NewsIntelResponse>(response.data);
     return {
       total: data.total,
+      analysisInput: data.analysisInput,
       items: (data.items || []).map(item => toCamelCase<NewsIntelItem>(item)),
     };
   },

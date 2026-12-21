@@ -142,7 +142,16 @@ def _handle_search_stock_news(stock_code: str, stock_name: str) -> dict:
 
     if _stock_run_cancelled():
         return {"error": "Stock analysis timed out before searching news"}
-    response = service.search_stock_news(query_code, query_name, max_results=5)
+    from src.core.trading_calendar import get_market_for_stock
+
+    is_cn = bool(query_code) and get_market_for_stock(query_code) == "cn"
+    options = {"agent_cn_news": True} if is_cn else {}
+    response = service.search_stock_news(query_code, query_name, max_results=5, **options)
+    if is_cn and not _stock_run_cancelled() and not (response.success and response.results):
+        response = service.search_stock_news(
+            query_code, query_name, max_results=5, agent_cn_news=True,
+            focus_keywords=[query_name, query_code, "公司公告", "股价异动原因", "热点题材"],
+        )
 
     if _stock_run_cancelled():
         record_news_evidence(0)
@@ -156,6 +165,7 @@ def _handle_search_stock_news(stock_code: str, stock_name: str) -> dict:
             "query": response.query,
             "success": False,
             "error": response.error_message,
+            "evidence_note": "检索失败，无法核实消息催化，不能推断没有催化因素。",
         }
 
     _persist_news_response(
@@ -183,6 +193,9 @@ def _handle_search_stock_news(stock_code: str, stock_name: str) -> dict:
         "provider": response.provider,
         "success": True,
         "results_count": len(response.results),
+        **({} if response.results else {
+            "evidence_note": "未检索到符合时效和相关性要求的新闻，不能断言没有消息催化。",
+        }),
         "results": [
             {
                 "title": r.title,
@@ -200,7 +213,8 @@ search_stock_news_tool = ToolDefinition(
     name="search_stock_news",
     description="Search for the latest news articles about a specific stock. "
                 "Requires both stock_code and stock_name for accurate search. "
-                "Returns news titles, snippets, sources, and URLs.",
+                "Returns news titles, snippets, sources, and URLs. Empty results or errors mean "
+                "news catalysts are unverified. Never infer that no catalyst exists.",
     parameters=[
         ToolParameter(
             name="stock_code",

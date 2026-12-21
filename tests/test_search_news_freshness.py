@@ -74,6 +74,41 @@ class SearchNewsFreshnessTestCase(unittest.TestCase):
         service._providers[0].search = mock_search
         return service, mock_search
 
+    def test_agent_cn_retry_uses_three_sessions_before_returning_evidence(self):
+        import pandas as pd
+        from src.agent.tools import search_tools
+        from src.agent.news_evidence import (
+            activate_news_evidence_scope, get_current_news_evidence, reset_news_evidence_scope,
+        )
+
+        service, search = self._create_service_with_mock_provider()
+        search.side_effect = [_response([]), _response([
+            _result("测试科技 600519 公司公告", "2026-12-18"),
+            _result("测试科技 600519 过期公告", "2026-12-16"),
+        ])]
+        token = activate_news_evidence_scope()
+        self.addCleanup(reset_news_evidence_scope, token)
+        with (
+            patch("src.core.trading_calendar.get_market_now", return_value=datetime(2026, 12, 21, 12)),
+            patch("src.core.trading_calendar.get_trading_dates",
+                  return_value=pd.to_datetime(["2026-12-17", "2026-12-18", "2026-12-21"])),
+            patch.object(search_tools, "_get_search_service", return_value=service),
+            patch.object(search_tools, "_persist_news_response"),
+        ):
+            result = search_tools._handle_search_stock_news("600519", "测试科技")
+        self.assertEqual(search.call_count, 2)
+        self.assertEqual(search.call_args.kwargs["days"], 5)
+        self.assertEqual(result["results_count"], 1)
+        self.assertEqual(get_current_news_evidence().total, 1)
+        self.assertEqual(result["results"][0]["published_date"], "2026-12-18")
+
+    def test_shorter_cn_news_limit_does_not_expand_to_three_sessions(self):
+        service, search = self._create_service_with_mock_provider(news_max_age_days=1)
+        with patch("src.core.trading_calendar.get_trading_dates") as calendar:
+            service.search_stock_news("600519", "测试科技", agent_cn_news=True)
+        calendar.assert_not_called()
+        self.assertEqual(search.call_args.kwargs["days"], 1)
+
     def test_effective_window_uses_profile_and_news_max_age(self) -> None:
         """window = min(profile_days, NEWS_MAX_AGE_DAYS)."""
         service, mock_search = self._create_service_with_mock_provider(

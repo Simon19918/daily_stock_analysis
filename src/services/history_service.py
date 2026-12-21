@@ -802,26 +802,22 @@ class HistoryService:
             logger.error(f"resolve_and_get_detail failed for {record_id}: {e}", exc_info=True)
             return None
 
+    def _news_for_record(self, record: Any, limit: int) -> tuple[List[Dict[str, str]], bool]:
+        raw = parse_json_field(getattr(record, "raw_result", None))
+        items = raw.get("agent_news_items") if isinstance(raw, dict) else None
+        if isinstance(items, list):
+            return [item for item in items if isinstance(item, dict)][:limit], True
+        return self.get_news_intel(query_id=record.query_id, limit=limit), False
+
+    def resolve_news_with_source(self, record_id: str, limit: int = 20) -> tuple[List[Dict[str, str]], bool]:
+        """Return news and whether it is the immutable Agent input snapshot."""
+        record = self._resolve_record(record_id)
+        if not record:
+            return [], False
+        return self._news_for_record(record, limit)
+
     def resolve_and_get_news(self, record_id: str, limit: int = 20) -> List[Dict[str, str]]:
-        """
-        Resolve record_id (int PK or query_id string) and return associated news.
-
-        Args:
-            record_id: integer PK (as string) or query_id string
-            limit: max items to return
-
-        Returns:
-            List of news intel dicts
-        """
-        try:
-            record = self._resolve_record(record_id)
-            if not record:
-                logger.warning(f"resolve_and_get_news: record not found for {record_id}")
-                return []
-            return self.get_news_intel(query_id=record.query_id, limit=limit)
-        except Exception as e:
-            logger.error(f"resolve_and_get_news failed for {record_id}: {e}", exc_info=True)
-            return []
+        return self.resolve_news_with_source(record_id, limit)[0]
 
     def resolve_and_get_diagnostics(self, record_id: str) -> Optional[Dict[str, Any]]:
         """
@@ -1182,7 +1178,7 @@ class HistoryService:
                 return []
 
             # Get query_id from record, then call original method
-            return self.get_news_intel(query_id=record.query_id, limit=limit)
+            return self._news_for_record(record, limit)[0]
 
         except Exception as e:
             logger.error(f"Failed to query news intelligence by record_id: {e}", exc_info=True)

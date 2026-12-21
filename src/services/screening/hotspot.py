@@ -380,8 +380,11 @@ def discover_hotspots(
         ))
 
     ranked = sorted(summaries, key=_hotspot_sort_key, reverse=True)[:max(int(top), 0)]
+    provider_obj = next((obj for label, obj in provider_chain if label == provider_used), None)
+    prepare = getattr(provider_obj, "prepare_constituents", None)
+    if callable(prepare):
+        prepare([summary.topic for summary in ranked])
     for summary in ranked:
-        provider_obj = next((obj for label, obj in provider_chain if label == provider_used), None)
         stocks = _load_scored_constituents(
             provider_obj,
             summary.topic,
@@ -949,8 +952,8 @@ def _load_scored_constituents(
     stock_source = f"{provider_label or 'provider'}.{source}_constituents"
     for stock in stocks:
         stock.source = stock.source or stock_source
-        stock.source_confidence = stock.source_confidence if stock.source_confidence is not None else 1.0
-        stock.fallback_used = False
+        if stock.source_confidence is None and not stock.fallback_used:
+            stock.source_confidence = 1.0
     return stocks
 
 
@@ -969,6 +972,8 @@ def _normalize_stock_rows(frame: pd.DataFrame) -> list[HotspotStock]:
         net_inflow = _safe_float(_row_value(row, ["net_inflow", "主力净流入", "主力净流入-净额"]))
         stock = HotspotStock(
             code=code,
+            source=_safe_text(row.get("source")) if pd.notna(row.get("source")) else "",
+            fallback_used=_safe_bool(row.get("fallback_used")),
             name=_safe_text(_row_value(row, ["name", "名称", "股票名称"])),
             change_pct=change_pct,
             amount=amount,
@@ -1303,6 +1308,9 @@ def _leader_fallback_stocks(
 
 
 def _set_summary_leaders(summary: HotspotSummary, stocks: list[HotspotStock]) -> None:
+    if stocks and all(stock.fallback_used for stock in stocks):
+        summary.fallback_used = True
+        _add_missing_fields(summary, ["live_stocks"])
     selected = [stock for stock in stocks if stock.role == "核心龙头"][:3]
     if not selected:
         selected = stocks[:3]

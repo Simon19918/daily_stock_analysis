@@ -56,7 +56,52 @@ class _ConcurrentKeyRemovalEnviron:
         return key in self._data
 
 
+class ScreeningConnectionTest(unittest.TestCase):
+    def test_tushare_calendar_only_includes_closed_sessions(self):
+        from unittest.mock import Mock
+
+        pro = Mock()
+        days = ["20261218", "20261221"]
+        pro.trade_cal.side_effect = lambda **kw: pd.DataFrame({
+            "cal_date": [day for day in days if day <= kw["end_date"]]
+        })
+        with patch.object(screening_snapshot, "get_screening_env_value", return_value=""), \
+                patch("src.core.trading_calendar.get_market_now") as now:
+            for clock, expected in [("00:02", days[0]), ("14:59", days[0]), ("15:00", days[1])]:
+                with self.subTest(clock=clock):
+                    now.return_value = pd.Timestamp(f"2026-12-21 {clock}", tz="Asia/Shanghai")
+                    self.assertEqual(screening_snapshot._resolve_tushare_trade_date(pro), expected)
+
+    def test_sdk_endpoint_survives_without_override(self):
+        for module in (screening_snapshot, screening_daily):
+            client = types.SimpleNamespace(_DataApi__http_url="https://example.test/dataapi")
+            with patch.object(module, "get_screening_env_value", return_value=""):
+                module._configure_tushare_client(client, token="test")
+            self.assertEqual(client._DataApi__http_url, "https://example.test/dataapi")
+
+    def test_local_proxy_bootstrap(self):
+        from src.config import apply_local_proxy
+
+        with patch.dict(os.environ, {"USE_PROXY": "true", "PROXY_PORT": "7890"}, clear=True):
+            apply_local_proxy()
+            self.assertEqual(os.environ["https_proxy"], "http://127.0.0.1:7890")
+        with patch.dict(os.environ, {"USE_PROXY": "true", "GITHUB_ACTIONS": "true"}, clear=True):
+            apply_local_proxy()
+            self.assertNotIn("https_proxy", os.environ)
+
+
 class ScreeningConfigIntEnvTestCase(unittest.TestCase):
+    def setUp(self) -> None:
+        # Keep real model credentials out of tests that use temporary screening.env files.
+        from src.services.screening import config
+
+        read_env = config._read_env_file_values
+        reader = patch.object(
+            config, "_read_env_file_values", side_effect=lambda path: {} if path.name == ".env" else read_env(path)
+        )
+        reader.start()
+        self.addCleanup(reader.stop)
+
     def _from_env(self, env: dict) -> ScreeningPipelineConfig:
         with patch.dict(os.environ, env, clear=True):
             return ScreeningPipelineConfig.from_env()

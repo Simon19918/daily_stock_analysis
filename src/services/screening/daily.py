@@ -74,7 +74,6 @@ _DAILY_HISTORY_CACHE_TTL_SECONDS = 24 * 60 * 60
 _SOURCE_HEALTH_FAILURE_THRESHOLD = 3
 _SOURCE_HEALTH_COOLDOWN_SECONDS = 5 * 60
 _DAILY_CALL_TIMEOUT_SECONDS = 20.0
-_DEFAULT_TUSHARE_HTTP_URL = "http://api.waditu.com"
 _BAOSTOCK_LOCK = BAOSTOCK_SESSION_LOCK
 _SOURCE_HEALTH: dict[str, dict[str, object]] = {}
 _SOURCE_HEALTH_LOCK = threading.Lock()
@@ -409,7 +408,6 @@ def _current_tushare_scope() -> tuple[str, str] | None:
     http_url = (
         get_screening_env_value("TUSHARE_API_URL").strip()
         or get_screening_env_value("TUSHARE_HTTP_URL").strip()
-        or _DEFAULT_TUSHARE_HTTP_URL
     )
     return _build_tushare_token_scope(_tushare_token(), http_url)
 
@@ -895,8 +893,10 @@ def _configure_tushare_client(pro: object, *, token: str) -> None:
     http_url = (
         get_screening_env_value("TUSHARE_API_URL").strip()
         or get_screening_env_value("TUSHARE_HTTP_URL").strip()
-        or _DEFAULT_TUSHARE_HTTP_URL
     )
+    # Preserve the installed SDK endpoint, including its version-specific path.
+    if not http_url:
+        return
     try:
         setattr(pro, "_DataApi__http_url", http_url)
     except Exception:

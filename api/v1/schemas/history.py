@@ -120,6 +120,7 @@ class NewsIntelItem(BaseModel):
 class NewsIntelResponse(BaseModel):
     """新闻情报响应"""
 
+    analysis_input: bool = Field(False, description="是否来自本次 Agent 检索快照")
     total: int = Field(..., description="新闻条数")
     items: List[NewsIntelItem] = Field(default_factory=list, description="新闻列表")
 

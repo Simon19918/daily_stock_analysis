@@ -2234,6 +2234,7 @@ class AnalysisResult:
     # 新闻检索实际命中的条数。None 表示未执行检索（如未配置搜索渠道），
     # 0 表示执行了检索但一条也没拿到；报告会针对两种原因使用不同披露文案。
     news_result_count: Optional[int] = None
+    agent_news_items: Optional[List[Dict[str, str]]] = None
     # 旧历史记录未持久化 news_result_count，重建时必须与明确的 None 区分，
     # 否则会把未知旧数据误报成「未配置搜索渠道」。实时分析默认值始终可信。
     news_result_count_known: bool = True

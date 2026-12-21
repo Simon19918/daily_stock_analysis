@@ -2327,6 +2327,24 @@ class StockAnalysisPipeline:
                     analysis_target=analysis_target,
                 )
             ]
+            # Keep the report bound to the actual tool evidence, even when URL
+            # deduplication associates a news row with a different query.
+            if result is not None and (matching_news_responses or not captured_news_responses):
+                result.agent_news_items = []
+                seen_urls = set()
+                for captured in matching_news_responses:
+                    for item in captured.response.results:
+                        url = str(getattr(item, "url", "") or "")
+                        title = str(getattr(item, "title", "") or "")
+                        key = url or title
+                        if not key or key in seen_urls:
+                            continue
+                        seen_urls.add(key)
+                        result.agent_news_items.append({
+                            "title": title,
+                            "url": url,
+                            "snippet": str(getattr(item, "snippet", "") or "")[:200],
+                        })
             reused_items = 0
             if matching_news_responses:
                 try:
@@ -2360,7 +2378,8 @@ class StockAnalysisPipeline:
                 except Exception as e:
                     logger.warning(f"[{code}] Agent mode failed to persist captured news intelligence: {e}")
             elif (
-                self.search_service is not None
+                captured_news_responses  # Only unrelated subjects were captured.
+                and self.search_service is not None
                 and self.search_service.is_available
             ):
                 try:

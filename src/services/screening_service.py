@@ -16,6 +16,7 @@ import os
 import re
 import threading
 import time
+import unicodedata
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextvars import ContextVar
@@ -1080,7 +1081,10 @@ class ScreeningService:
             "enabled": True,
             "provider": provider_name,
             "provider_used": "dsa_eastmoney_board_change" if direct_hotspot_fallback_used else str(getattr(raw, "provider_used", "")),
-            "fallback_used": direct_hotspot_fallback_used or bool(getattr(raw, "fallback_used", False)),
+            "fallback_used": (
+                direct_hotspot_fallback_used or bool(getattr(raw, "fallback_used", False))
+                or any(isinstance(row, dict) and row.get("fallback_used") for row in selected)
+            ),
             "cache_used": False,
             "cached_at": None,
             "source_errors": source_errors,
@@ -2057,6 +2061,74 @@ def _resolve_hotspot_provider(provider: str) -> Tuple[str, Any]:
     return "akshare", DsaEastMoneyHotspotProvider()
 
 
+def _sina_board_key(name: str) -> str:
+    return unicodedata.normalize("NFKC", name).strip().casefold()
+
+
+def _sina_board_base(key: str) -> str:
+    return re.sub(r"(?:概念板块|概念|板块)$", "", key)
+
+
+def _sina_constituents(topics: List[str]) -> Dict[str, Any]:
+    """Resolve current Sina nodes and fetch only requested boards inside the timeout worker."""
+    import akshare as ak
+    import pandas as pd
+    from akshare.stock_feature.stock_classify_sina import stock_classify_board
+
+    boards = stock_classify_board()
+    exact: Dict[str, set[str]] = {}
+    aliases: Dict[str, set[str]] = {}
+    for group in ("申万三级", "申万二级", "申万一级", "热门概念", "地域板块"):
+        table = boards.get(group)
+        if table is None or not {"name", "code"}.issubset(table.columns):
+            continue
+        for name, code in zip(table["name"], table["code"]):
+            if pd.isna(name) or pd.isna(code):
+                continue
+            key = _sina_board_key(str(name))
+            node = str(code).strip()
+            if not key or not node:
+                continue
+            exact.setdefault(key, set()).add(node)
+            base = _sina_board_base(key)
+            if base:
+                aliases.setdefault(base, set()).add(node)
+            if group == "地域板块":
+                region = re.sub(r"(?:省|市|自治区)$", "", key)
+                if region:
+                    aliases.setdefault(region, set()).add(node)
+            if key.endswith("自贸区"):
+                aliases.setdefault(key[:-1], set()).add(node)
+
+    results = {}
+    for topic in topics:
+        key = _sina_board_key(topic)
+        # Preserve collisions across groups rather than choosing by directory order.
+        candidates = exact.get(key) or aliases.get(_sina_board_base(key), set())
+        if len(candidates) != 1:
+            logger.info("Sina board lookup for %s yielded %d candidates; using backup", topic, len(candidates))
+            continue
+        node = next(iter(candidates))
+        try:
+            frame = ak.stock_sector_detail(sector=node).rename(columns={
+                "changepercent": "change_pct", "turnoverratio": "turnover_rate",
+            })
+            valid = (
+                frame["code"].astype(str).str.fullmatch(r"[0-9]{6}")
+                & frame["name"].fillna("").str.strip().ne("")
+                & ~frame["name"].str.contains("退", na=False)
+                & pd.to_numeric(frame["trade"], errors="coerce").gt(0)
+                & frame["change_pct"].map(lambda value: _safe_float(value) is not None)
+            )
+            frame = frame.loc[valid].drop_duplicates("code").copy()
+            if not frame.empty:
+                frame["source"] = "sina." + node
+                results[topic] = frame
+        except Exception as exc:
+            logger.warning("Sina constituent lookup failed for %s: %s", topic, exc)
+    return results
+
+
 class DsaEastMoneyHotspotProvider:
     """Minimal EastMoney board provider for Screening hotspot scoring."""
 
@@ -2298,11 +2370,41 @@ class DsaEastMoneyHotspotProvider:
             })
         return rows
 
+    def _query_sina(self, topics: List[str]) -> Dict[str, Any]:
+        from data_provider.akshare_fetcher import _akshare_call_with_timeout
+
+        return _akshare_call_with_timeout(
+            _sina_constituents, topics, timeout=self._akshare_timeout_seconds(),
+            call_name="screening.sina_constituents",
+        )
+
+    def prepare_constituents(self, topics: List[str]) -> None:
+        # One worker per batch avoids starting a Python interpreter for every board on Windows.
+        if not hasattr(self, "_sina_frames"):
+            self._sina_frames: Dict[str, Any] = {}
+        pending = [topic for topic in dict.fromkeys(topics) if topic not in self._sina_frames]
+        for start in range(0, len(pending), 12):
+            batch = pending[start:start + 12]
+            self._sina_frames.update(dict.fromkeys(batch))
+            if not self._CONSTITUENT_WORKER_SLOTS.acquire(blocking=False):
+                logger.warning("Sina constituent batch skipped: worker capacity exhausted")
+                continue
+            try:
+                with self._source_call_budget():
+                    self._sina_frames.update(self._query_sina(batch))
+            except Exception as exc:
+                logger.warning("Sina constituent batch failed, using backup sources: %s", exc)
+            finally:
+                self._CONSTITUENT_WORKER_SLOTS.release()
+
     def stock_board_concept_cons_em(self, symbol: str = "") -> Any:
         with self._source_call_budget():
             cached = self._get_constituent_cache("concept", symbol)
             if cached is not None:
                 return cached
+            self.prepare_constituents([symbol])
+            if self._sina_frames[symbol] is not None:
+                return self._sina_frames[symbol].copy()
             frames = self._fetch_constituent_sources(symbol, source="concept")
             frames.append(self._fallback_constituents(symbol))
             frames.append(self._related_hotspot_constituents(symbol))
@@ -2315,6 +2417,9 @@ class DsaEastMoneyHotspotProvider:
             cached = self._get_constituent_cache("industry", symbol)
             if cached is not None:
                 return cached
+            self.prepare_constituents([symbol])
+            if self._sina_frames[symbol] is not None:
+                return self._sina_frames[symbol].copy()
             frames = self._fetch_constituent_sources(symbol, source="industry")
             frames.append(self._fallback_constituents(symbol))
             frame = self._merge_constituent_frames(frames)
@@ -2881,6 +2986,8 @@ class DsaEastMoneyHotspotProvider:
             "name": name,
             "change_pct": None,
             "hot_stock_score": 60.0,
+            "source": "eastmoney_board_change",
+            "fallback_used": True,
         }])
 
     def _related_hotspot_constituents(self, topic: str) -> Any:
@@ -2917,6 +3024,7 @@ class DsaEastMoneyHotspotProvider:
                 "role": f"{group}活跃股",
                 "hot_stock_score": 35.0,
                 "source": "eastmoney_board_change.related_group",
+                "fallback_used": True,
             })
             if len(rows) >= 12:
                 break
@@ -2978,7 +3086,7 @@ class DsaEastMoneyHotspotProvider:
             records.append({
                 "code": code,
                 "name": name,
-                "change_pct": _safe_float(row.get("change_pct") or row.get("涨跌幅") or row.get("涨幅")),
+                "change_pct": _safe_float(row.get("change_pct", row.get("涨跌幅") or row.get("涨幅"))),
                 "amount": _safe_float(row.get("amount") or row.get("成交额") or row.get("成交金额")),
                 "turnover_rate": _safe_float(row.get("turnover_rate") or row.get("换手率")),
                 "volume_ratio": _safe_float(row.get("volume_ratio") or row.get("量比")),

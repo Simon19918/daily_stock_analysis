@@ -21,11 +21,12 @@ Daily Stock Analysis - FastAPI 后端服务入口
 
 import logging
 
-from src.config import setup_env, get_config
+from src.config import apply_local_proxy, setup_env, get_config
 from src.logging_config import setup_logging
 
 # 初始化环境变量与日志
 setup_env()
+apply_local_proxy()
 
 config = get_config()
 level_name = (config.log_level or "INFO").upper()
