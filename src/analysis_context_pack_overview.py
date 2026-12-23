@@ -61,6 +61,7 @@ def render_analysis_context_pack_overview(
                         _first_item_field(block.get("items"), "source"),
                     ),
                     **_public_timestamps(block),
+                    **_public_holder_coverage(key, _nested(block, "metadata", "holder_coverage")),
                     "warnings": _list_strings(block.get("warnings")),
                     "missing_reasons": _item_missing_reasons(block.get("items")),
                 }
@@ -128,6 +129,15 @@ def extract_analysis_context_pack_overview(context_snapshot: Any, raw_result: An
     if not isinstance(overview, Mapping):
         return None
     public = _sanitize_persisted_overview(overview)
+    fundamental = _nested(snapshot, "enhanced_context", "fundamental_context")
+    if public and _nested(fundamental, "coverage", "institution") in ("partial", "failed"):
+        errors = _nested(fundamental, "institution", "errors")
+        timeout = isinstance(errors, list) and "fundamental_bundle timeout" in errors
+        reason = "institution_fallback_timeout" if timeout else "institution_incomplete"
+        for block in public["blocks"]:
+            if block["key"] == "fundamentals" and block["status"] == "partial" and not block.get("holder_coverage"):
+                if reason not in block["missing_reasons"]:
+                    block["missing_reasons"].append(reason)
     raw = _as_mapping(raw_result) or {}
     items = raw.get("agent_news_items")
     if (isinstance(items, list) and raw.get("news_evidence_present") is True
@@ -200,6 +210,7 @@ def _sanitize_persisted_overview(overview: Mapping[str, Any]) -> Optional[Dict[s
                 "status": status,
                 "source": _safe_text(block.get("source")) or None,
                 **_public_timestamps(block),
+                **_public_holder_coverage(key, block.get("holder_coverage")),
                 "warnings": _list_strings(block.get("warnings")),
                 "missing_reasons": _list_strings(block.get("missing_reasons"), limit=3),
             }
@@ -228,6 +239,18 @@ def _sanitize_persisted_overview(overview: Mapping[str, Any]) -> Optional[Dict[s
     if "data_quality" in overview:
         sanitized["data_quality"] = _sanitize_data_quality(overview.get("data_quality"))
     return sanitized
+
+
+def _public_holder_coverage(key: str, value: Any) -> Dict[str, Any]:
+    """Only expose counts and the computation basis, never shareholder identities."""
+    if key != "fundamentals" or not isinstance(value, Mapping):
+        return {}
+    counts = {k: _safe_int(value.get(k)) for k in ("known", "derived", "entrants")}
+    if any(n is None or not 0 <= n <= 10 for n in counts.values()):
+        return {}
+    if counts["derived"] > counts["known"]:
+        return {}
+    return {"holder_coverage": {**counts, "aggregate": value.get("aggregate") is True}}
 
 
 def _public_timestamps(block: Mapping[str, Any]) -> Dict[str, str]:

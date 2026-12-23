@@ -117,7 +117,12 @@ def _screening_task_not_found(task_id: str) -> HTTPException:
 
 @router.get("/status")
 def screening_status(config: Config = Depends(get_config_dep)) -> Dict[str, Any]:
-    return _service(config).status()
+    pending = get_task_queue().list_pending_tasks()
+    return {
+        **_service(config).status(),
+        "snapshot_contract": 1,
+        "pending_screenings": sum(t.report_type == "screening_screen" for t in pending),
+    }
 
 
 @router.get("/strategies")

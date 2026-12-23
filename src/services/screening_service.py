@@ -1313,6 +1313,8 @@ class ScreeningService:
             "market": raw_data.get("market") or market,
             "snapshot_count": raw_data.get("snapshot_count"),
             "snapshot_source": raw_data.get("snapshot_source") or "",
+            "snapshot_trade_date": raw_data.get("snapshot_trade_date"),
+            "snapshot_fallback": raw_data.get("snapshot_fallback"),
             "after_filter_count": raw_data.get("after_filter_count"),
             "llm_ranked": raw_data.get("llm_ranked"),
             "llm_market_view": raw_data.get("llm_market_view") or "",

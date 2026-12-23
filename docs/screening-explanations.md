@@ -68,3 +68,13 @@
 ### 浏览器测试入口隔离
 
 `npm run test:smoke` 使用默认 `playwright.config.ts`，明确排除 `e2e/fixtures/`；未设置 `DSA_WEB_SMOKE_PASSWORD` 时继续跳过需要登录的 smoke，不启动后端/Web 服务。选股的 5 个 API mock fixture 仅通过 `npx playwright test --config playwright.fixture.config.ts` 运行，该配置独立启动 Web 服务，不需要密码或后端。CI 同时执行无密码默认入口与专用 fixture 入口，避免仅专用配置通过掩盖默认入口回归。
+
+### 选股快照归属
+
+同步及异步选股结果（包括零候选）增加 snapshot_trade_date 和 snapshot_fallback。
+前者仅在原始快照所有行具有同一有效交易日时返回 YYYY-MM-DD，否则为 null。
+后者标记是否回退至过期快照。结合 snapshot_source 使用，运行时间不能证明行情日期。
+
+GET /api/v1/screening/status 返回 snapshot_contract=1 表示该服务支持快照字段。回退状态未知时 snapshot_fallback 为 null。服务升级不会给旧任务补写快照依据。
+
+pending_screenings 统计当前服务队列中尚未结束的异步选股任务（含排队）。单进程调用方可在提交回执丢失时核对占用数量。该计数不能证明某个任务成功，也不能用于恢复其结果。

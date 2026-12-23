@@ -180,6 +180,7 @@ def test_pipeline_passes_daily_history_cache_settings_to_enrichment(monkeypatch)
             }
         ]
     )
+    snapshot_df["trade_date"] = "20261222"
     snapshot_df.attrs.update({
         "snapshot_source": "sina",
         "source_errors": [],
@@ -245,8 +246,18 @@ def test_pipeline_passes_daily_history_cache_settings_to_enrichment(monkeypatch)
     assert captured["cache_dir"] == Path("/tmp/daily-history-cache")
     assert captured["cache_ttl_seconds"] == 6 * 60 * 60
     assert captured["history_fetcher"] is history_fetcher
+    assert result.snapshot_trade_date == "2026-12-22"
+    assert result.snapshot_fallback is False
     assert result.daily_enriched is True
     assert result.effective_factor_weights == {"value": 1.0}
+
+    monkeypatch.setattr(screening_pipeline, "apply_hard_filters", lambda df, _filters: df.iloc[:0].copy())
+    snapshot_df.attrs["fallback_used"] = True
+    empty = screening_pipeline.screen("demo", use_llm=False, config=config)
+    assert not empty.picks and empty.snapshot_trade_date == "2026-12-22"
+    assert empty.snapshot_fallback is True
+    snapshot_df = pd.concat([snapshot_df, snapshot_df.assign(trade_date="20261221")])
+    assert screening_pipeline.screen("demo", use_llm=False, config=config).snapshot_trade_date is None
 
 
 def test_dsa_post_analyzer_records_attempted_and_capped_statuses(monkeypatch) -> None:

@@ -951,6 +951,7 @@ class StockAnalysisPipeline:
 
             # Step 3: 趋势分析（基于交易理念）— 在 Agent 分支之前执行，供两条路径共用
             trend_result: Optional[TrendAnalysisResult] = None
+            daily_bar_date = None
             try:
                 from src.services.history_loader import get_frozen_target_date
                 _mkt = get_market_for_stock(normalize_stock_code(code))
@@ -967,6 +968,7 @@ class StockAnalysisPipeline:
                             market_phase_context=market_phase_context_dict,
                         )
                     trend_result = self.trend_analyzer.analyze(df, code)
+                    daily_bar_date = self._daily_evidence(df)
                     logger.info(
                         f"{log_stock_name}({code}) trend analysis: {trend_result.trend_status.name}, "
                         f"buy_signal={trend_result.buy_signal.name}, score={trend_result.signal_score}"
@@ -986,6 +988,7 @@ class StockAnalysisPipeline:
                     chip_data,
                     fundamental_context,
                     trend_result,
+                    daily_bar_date=daily_bar_date,
                     market_phase_context=market_phase_context_dict,
                     market_phase_summary=market_phase_summary,
                     daily_market_context=daily_market_context,
@@ -1930,6 +1933,7 @@ class StockAnalysisPipeline:
         fundamental_context: Optional[Dict[str, Any]] = None,
         trend_result: Optional[TrendAnalysisResult] = None,
         *,
+        daily_bar_date: Optional[str] = None,
         market_phase_context: Optional[Dict[str, Any]] = None,
         market_phase_summary: Optional[Dict[str, Any]] = None,
         daily_market_context: Optional[DailyMarketContext] = None,
@@ -2053,11 +2057,13 @@ class StockAnalysisPipeline:
                         df = pd.DataFrame([bar.to_dict() for bar in historical_bars])
                         if self.config.enable_realtime_quote and realtime_quote:
                             df = self._augment_historical_with_realtime(
-                                df, realtime_quote, code, market=market
+                                df, realtime_quote, code, market=market,
+                                market_phase_context=market_phase_context,
                             )
                         refreshed_trend = self.trend_analyzer.analyze(df, code)
                         if is_trend_result_populated(refreshed_trend):
                             trend_result = refreshed_trend
+                            daily_bar_date = self._daily_evidence(df)
                             initial_context["trend_result"] = self._safe_to_dict(
                                 refreshed_trend
                             )
@@ -2473,6 +2479,8 @@ class StockAnalysisPipeline:
                         analysis_context_pack_overview=analysis_context_pack_overview,
                         market_phase_summary=market_phase_summary,
                     )
+                    if daily_bar_date and "trend_result" in initial_context:
+                        agent_context_snapshot["trend_daily_bar_date"] = daily_bar_date
                     result.diagnostic_context_snapshot = agent_context_snapshot
                     agent_context_snapshot["stock_name"] = resolved_stock_name
                     if _is_current_stock_cancelled():
@@ -3557,6 +3565,13 @@ class StockAnalysisPipeline:
         else:
             return "震荡整理 ↔️"
 
+    @staticmethod
+    def _daily_evidence(frame: pd.DataFrame) -> Optional[str]:
+        """Last persisted daily bar used for trend analysis, excluding synthetic quotes."""
+        if frame.empty or frame.attrs.get("quote_augmented") or "date" not in frame:
+            return None
+        return pd.Timestamp(frame["date"].iloc[-1]).date().isoformat()
+
     def _augment_historical_with_realtime(
         self,
         df: pd.DataFrame,
@@ -3666,6 +3681,7 @@ class StockAnalysisPipeline:
             }
             new_df = pd.DataFrame([new_row])
             df = pd.concat([df, new_df], ignore_index=True)
+        df.attrs["quote_augmented"] = True
         if volume_unverified:
             df.attrs["volume_unverified"] = True
         return df

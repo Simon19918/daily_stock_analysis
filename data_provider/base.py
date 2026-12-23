@@ -4745,6 +4745,8 @@ class DataFetcherManager:
         bundle_ms = 0
         bundle_errors = []
         blocks = ("growth", "earnings", "institution")
+        # A subtotal alone must neither suppress fallback nor count as a complete indicator.
+        subtotal = primary["institution"].pop("known_holder_change_sum", None) if primary else None
         if (not primary or primary["errors"] or not primary["growth"]
                 or not primary["institution"] or not primary["earnings"].get("financial_report")):
             if remaining_seconds <= 0:
@@ -4860,6 +4862,8 @@ class DataFetcherManager:
         growth_status = self._infer_block_status(growth_payload, bundle_status)
         earnings_status = self._infer_block_status(earnings_payload, bundle_status)
         institution_status = self._infer_block_status(institution_payload, bundle_status)
+        if subtotal is not None:
+            institution_payload["known_holder_change_sum"] = subtotal
 
         result_ctx["growth"] = self._build_fundamental_block(
             growth_status,
@@ -4879,6 +4883,8 @@ class DataFetcherManager:
             bundle_chain,
             institution_errors,
         )
+        if primary and primary.get("holder_coverage"):
+            result_ctx["institution"]["holder_coverage"] = primary["holder_coverage"]
 
         # capital flow
         if is_etf:

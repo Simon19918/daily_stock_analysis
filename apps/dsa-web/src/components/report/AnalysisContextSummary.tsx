@@ -3,6 +3,7 @@ import { ChevronDown, Database } from 'lucide-react';
 import type {
   AnalysisContextPackBlockStatus,
   AnalysisContextPackOverview,
+  AnalysisContextPackOverviewBlock,
   ReportLanguage,
 } from '../../types/analysis';
 import { normalizeReportLanguage } from '../../utils/reportLanguage';
@@ -170,6 +171,8 @@ const MISSING_REASON_LABELS: Record<ReportLanguage, Record<string, string>> = {
     fundamental_context_missing: '基本面未进入本次分析，结论未使用基本面数据；请检查基本面数据源、网络或限流后重新分析',
     fundamental_pipeline_failed: '基本面抓取失败，本次分析未使用基本面数据；请检查数据源配置、网络或限流后重新分析',
     fundamentals_not_supported: '当前市场或标的不支持基本面数据，本次分析未使用该数据；请结合其他指标判断',
+    institution_fallback_timeout: '机构持仓变动数据不完整，备用数据源请求超时',
+    institution_incomplete: '机构持仓变动数据不完整，未取得完整的十大股东变动指标',
     fundamental_coverage_missing: '基本面覆盖数据未进入本次分析，结论可能缺少部分财务信息；请检查数据源覆盖范围后重新分析',
     fundamental_source_chain_missing: '未记录基本面来源链元数据；基本面是否进入本次分析以当前状态为准，请结合来源和告警复核数据出处',
     chip_distribution_missing: '筹码数据未进入本次分析，结论未使用筹码分布；请确认当前市场或标的数据支持情况',
@@ -185,6 +188,8 @@ const MISSING_REASON_LABELS: Record<ReportLanguage, Record<string, string>> = {
     fundamental_context_missing: 'Fundamentals were not included, so the conclusion did not use fundamental data; check the data source, network, or rate limits and rerun',
     fundamental_pipeline_failed: 'Fundamental retrieval failed and this analysis did not use fundamental data; check the data-source configuration, network, or rate limits and rerun',
     fundamentals_not_supported: 'Fundamental data is not supported for this market or symbol and was not used; cross-check other indicators',
+    institution_fallback_timeout: 'Holder changes are incomplete. The backup source timed out.',
+    institution_incomplete: 'The top ten shareholder change data is incomplete.',
     fundamental_coverage_missing: 'Fundamental coverage was not included, so some financial context may be missing; check source coverage and rerun',
     fundamental_source_chain_missing: 'Fundamental source-chain metadata was not recorded; use the current status to determine whether fundamentals were included, and review the source and warnings for provenance',
     chip_distribution_missing: 'Chip distribution was not included and was not used in the conclusion; confirm support for this market or symbol',
@@ -200,6 +205,8 @@ const MISSING_REASON_LABELS: Record<ReportLanguage, Record<string, string>> = {
     fundamental_context_missing: '펀더멘털이 포함되지 않아 결론에 펀더멘털 데이터가 반영되지 않았습니다. 데이터 소스, 네트워크 또는 제한을 확인한 후 다시 분석하세요',
     fundamental_pipeline_failed: '펀더멘털 수집에 실패해 이번 분석에서 사용되지 않았습니다. 데이터 소스 설정, 네트워크 또는 제한을 확인한 후 다시 분석하세요',
     fundamentals_not_supported: '현재 시장 또는 종목은 펀더멘털 데이터를 지원하지 않아 분석에 사용되지 않았습니다. 다른 지표와 함께 판단하세요',
+    institution_fallback_timeout: '보유량 변동 자료가 불완전하며 대체 데이터 요청 시간이 초과되었습니다.',
+    institution_incomplete: '상위 10대 주주의 보유량 변동 자료가 불완전합니다.',
     fundamental_coverage_missing: '펀더멘털 커버리지가 포함되지 않아 일부 재무 맥락이 빠질 수 있습니다. 소스 범위를 확인한 후 다시 분석하세요',
     fundamental_source_chain_missing: '펀더멘털 소스 체인 메타데이터가 기록되지 않았습니다. 펀더멘털 포함 여부는 현재 상태를 기준으로 판단하고 출처와 경고를 함께 확인하세요',
     chip_distribution_missing: '매물대 데이터가 포함되지 않아 결론에 반영되지 않았습니다. 현재 시장 또는 종목의 지원 여부를 확인하세요',
@@ -299,6 +306,33 @@ const formatLimitation = (
   const statusLabel = (text.status as Record<string, string>)[status] || status;
   return language === 'zh' ? `${label}：${statusLabel}` : `${label}: ${statusLabel}`;
 };
+
+function holderDetail(block: AnalysisContextPackOverviewBlock, language: ReportLanguage) {
+  if (block.key !== 'fundamentals' || !block.holderCoverage) return null;
+  const { known, entrants, derived, aggregate } = block.holderCoverage;
+  if (known === 10 && !derived) return null;
+  const parts = {
+    zh: [
+      `十大股东中，${known}/10 名的持股变动可核实。`,
+      derived && `其中 ${derived} 名按两期持股数补算。`,
+      entrants && `${entrants} 名新进前十，上期持股未按零计算。`,
+      aggregate && '采用两期前十持股总量之差，包含名单更替的影响。',
+    ],
+    en: [
+      `Individual changes verified for ${known}/10 top shareholders.`,
+      derived && `${derived} calculated from consecutive holdings.`,
+      entrants && `${entrants} new entrants. Prior holdings were not assumed to be zero.`,
+      aggregate && 'The change in top ten totals includes membership changes.',
+    ],
+    ko: [
+      `상위 10명 중 ${known}명의 보유량 변동 확인.`,
+      derived && `${derived}명은 두 기간의 보유량으로 계산했습니다.`,
+      entrants && `신규 진입 ${entrants}명의 이전 보유량을 0으로 간주하지 않았습니다.`,
+      aggregate && '상위 10명의 보유량 합계 차이에는 구성원 변경이 포함됩니다.',
+    ],
+  };
+  return parts[language].filter(Boolean).join(' ');
+}
 
 const formatMissingReason = (
   reason: string,
@@ -453,6 +487,7 @@ export const AnalysisContextSummary: React.FC<AnalysisContextSummaryProps> = ({
             {overview.blocks.map((block) => {
               const style = STATUS_STYLE[block.status] || STATUS_STYLE.missing;
               const hasMissingReasons = Boolean(block.missingReasons?.length);
+              const holders = holderDetail(block, reportLanguage);
               const detail = hasMissingReasons
                 ? block.missingReasons
                   ?.map((reason) => formatMissingReason(
@@ -461,7 +496,8 @@ export const AnalysisContextSummary: React.FC<AnalysisContextSummaryProps> = ({
                     block.status,
                   ))
                   .join('; ')
-                : block.status === 'partial' && block.warnings?.includes(OVERLAY_WARNING)
+                : block.status === 'partial' && (block.warnings?.includes(OVERLAY_WARNING)
+                  || (holders && !block.holderCoverage?.aggregate && block.holderCoverage?.known !== 10))
                   ? null
                   : STATUS_FALLBACK_GUIDANCE[reportLanguage][block.status];
               return (
@@ -484,9 +520,9 @@ export const AnalysisContextSummary: React.FC<AnalysisContextSummaryProps> = ({
                       {text.warnings}: {block.warnings.map(formatWarning).join(', ')}
                     </p>
                   ) : null}
-                  {detail ? (
+                  {holders || detail ? (
                     <p className="mt-2 text-xs leading-5 text-muted-text">
-                      {text.missingReasons}: {detail}
+                      {text.missingReasons}: {[holders, detail].filter(Boolean).join(' ')}
                     </p>
                   ) : null}
                 </div>

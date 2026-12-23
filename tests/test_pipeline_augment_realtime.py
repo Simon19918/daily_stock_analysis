@@ -28,6 +28,12 @@ def _make_df(dates_and_closes):
 class AugmentRealtimeMarketDateTestCase(unittest.TestCase):
     """Verify _augment_historical_with_realtime uses market-local date, not server date."""
 
+    def test_agent_daily_evidence_excludes_quote_augmented_bars(self):
+        frame = _make_df([(date(2026, 2, 2), 123)])
+        self.assertEqual(StockAnalysisPipeline._daily_evidence(frame), "2026-02-02")
+        frame.attrs["quote_augmented"] = True
+        self.assertIsNone(StockAnalysisPipeline._daily_evidence(frame))
+
     @patch("src.core.pipeline.is_market_open", return_value=True)
     @patch("src.core.pipeline.get_market_now")
     @patch("src.core.pipeline.get_market_for_stock", return_value="us")

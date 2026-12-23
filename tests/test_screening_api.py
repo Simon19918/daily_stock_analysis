@@ -152,6 +152,8 @@ class ScreeningOpportunitiesApiTestCase(unittest.TestCase):
 
     def test_status_exposes_builtin_engine_provenance(self) -> None:
         payload = screening_endpoint.screening_status(config=self._config(enabled=True))
+        self.assertEqual(payload["snapshot_contract"], 1)
+        self.assertIsInstance(payload["pending_screenings"], int)
 
         self.assertTrue(payload["available"])
         self.assertEqual(payload["engine"], "builtin")
@@ -2553,7 +2555,8 @@ class ScreeningOpportunitiesApiTestCase(unittest.TestCase):
             status=QueueTaskStatus.COMPLETED,
             progress=100,
             message="任务执行完成",
-            result={"enabled": True, "candidates": [], "candidate_count": 0},
+            result={"enabled": True, "candidates": [], "candidate_count": 0,
+                    "snapshot_trade_date": "2026-12-22", "snapshot_fallback": False},
             report_type="screening_screen",
         )
         fake_queue = MagicMock()
@@ -2564,6 +2567,8 @@ class ScreeningOpportunitiesApiTestCase(unittest.TestCase):
 
         self.assertEqual(payload.status, "completed")
         self.assertEqual(payload.result["candidate_count"], 0)
+        self.assertEqual(payload.result["snapshot_trade_date"], "2026-12-22")
+        self.assertIs(payload.result["snapshot_fallback"], False)
 
     def test_screen_task_status_rejects_non_screening_task(self) -> None:
         task = TaskInfo(

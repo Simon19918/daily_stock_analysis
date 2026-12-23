@@ -365,6 +365,7 @@ export interface AnalysisContextPackOverviewBlock {
   source?: string | null;
   warnings: string[];
   missingReasons: string[];
+  holderCoverage?: { known: number; derived: number; entrants: number; aggregate: boolean } | null;
 }
 
 export interface AnalysisContextPackOverviewCounts {

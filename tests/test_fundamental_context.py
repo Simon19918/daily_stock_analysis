@@ -256,6 +256,37 @@ class TestFundamentalContext(unittest.TestCase):
             self.assertIn("tushare.moneyflow: permission denied", denied["errors"])
             self.assertNotIn("private_detail", str(denied))
 
+    def test_holder_changes_match_names_and_separate_new_entrants(self):
+        from data_provider.tushare_fundamental_adapter import _holder_changes
+
+        previous = [dict(end_date="20260630", holder_name=str(i), hold_amount=100 + i)
+                    for i in reversed(range(10))]
+        current = [dict(end_date="20260930", holder_name=str(i), hold_amount=101 + i,
+                        hold_change=1 if i < 8 else None) for i in range(10)]
+
+        def calculate(prior):
+            return _holder_changes(pd.DataFrame(current + prior))
+
+        data, coverage = calculate(previous)
+        self.assertEqual(data["top10_holder_change"], 10)
+        self.assertEqual(coverage["derived"], 2)
+        current[-1].update(holder_name="new", hold_amount=150)
+        data, coverage = calculate(previous)
+        self.assertNotIn("top10_holder_change", data)
+        self.assertEqual(data["top10_total_shares_delta"], 50)
+        self.assertEqual(data["known_holder_change_sum"], 9)
+        self.assertEqual(coverage["entrants"], 1)
+        self.assertEqual(coverage["known"], 9)
+        for prior in ([], previous[:-1], previous[:-1] + [previous[0]]):
+            data, coverage = calculate(prior)
+            self.assertNotIn("top10_total_shares_delta", data)
+            self.assertNotIn("top10_holder_change", data)
+            self.assertEqual(coverage["entrants"], 0)
+        current[-1]["hold_amount"] = float("nan")
+        self.assertNotIn("top10_total_shares_delta", calculate(previous)[0])
+        current[-1]["holder_name"] = current[0]["holder_name"]
+        self.assertFalse(calculate(previous)[0])
+
     def test_tushare_priority_and_partial_fallback(self):
         from data_provider.tushare_fetcher import TushareFetcher
 
@@ -294,6 +325,11 @@ class TestFundamentalContext(unittest.TestCase):
                 patch.object(manager, "get_dragon_tiger_context", return_value=block), \
                 patch.object(manager, "get_board_context", return_value=block):
             result = manager.get_fundamental_context("000541.SZ", realtime_quote=SimpleNamespace(price=10))
+            rows["top10_holders"][-1]["hold_change"] = None
+            partial = manager.get_fundamental_context("000541.SZ", realtime_quote=SimpleNamespace(price=10))
+            self.assertEqual(partial["coverage"]["institution"], "partial")
+            self.assertEqual(partial["institution"]["holder_coverage"]["known"], 9)
+            self.assertEqual(partial["institution"]["data"], {"known_holder_change_sum": 36})
         self.assertEqual(result["valuation"]["data"]["total_mv"], 1230000)
         self.assertEqual(result["growth"]["data"]["roe"], 6)
         self.assertEqual(result["growth"]["data"]["revenue_yoy"], 0)

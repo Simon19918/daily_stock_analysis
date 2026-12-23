@@ -245,6 +245,8 @@ class ScreenResult:
     result_variant_applied: bool = False
     result_variant_pool_size: int = 0
     result_variant_rotated_slots: int = 0
+    snapshot_trade_date: str | None = None
+    snapshot_fallback: bool | None = None
     saved_path: str = ""
     # Offset-aware local time: a naive wall time loses the DST fold,
     # so two runs in the repeated hour (e.g. 2026-11-01 01:30 in

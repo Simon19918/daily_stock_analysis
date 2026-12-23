@@ -384,9 +384,11 @@ def _build_fundamentals_block(artifacts: PipelineAnalysisArtifacts) -> AnalysisC
     session_date = _resolve_analysis_session_date(artifacts)
     upcoming_dividends = _extract_upcoming_dividends(context, reference_date=session_date)
     warnings = _build_upcoming_dividend_warnings(upcoming_dividends)
+    institution = context.get("institution")
     metadata = {
         "status": raw_status or None,
         "coverage": coverage,
+        "holder_coverage": institution.get("holder_coverage") if isinstance(institution, dict) else None,
         "source_chain": source_chain,
         "upcoming_dividends": upcoming_dividends,
     }

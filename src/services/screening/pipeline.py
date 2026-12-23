@@ -223,6 +223,17 @@ def _screen_with_config(
         cache_ttl_seconds=config.snapshot_cache_ttl_seconds,
         market=market,
     )
+    # Only an unambiguous provider date can identify the snapshot, even for zero picks.
+    snapshot_date = None
+    if not snapshot_df.empty and "trade_date" in snapshot_df:
+        dates = snapshot_df["trade_date"].astype(str).str.replace("-", "", regex=False).unique()
+        if len(dates) == 1 and len(dates[0]) == 8 and dates[0].isdigit():
+            try:
+                snapshot_date = datetime.strptime(dates[0], "%Y%m%d").date().isoformat()
+            except ValueError:
+                pass
+    provenance = dict(snapshot_trade_date=snapshot_date,
+                      snapshot_fallback=snapshot_df.attrs.get("fallback_used"))
     effective_industry_map_files = (
         list(industry_map_files)
         if industry_map_files is not None
@@ -286,6 +297,7 @@ def _screen_with_config(
             run_id=run_id,
             degradation=[*degradation, "No candidates after hard filter"],
             snapshot_source=snapshot_source,
+            **provenance,
             source_errors=source_errors,
             strategy_version=strat.version,
             strategy_category=strat.category,
@@ -419,6 +431,7 @@ def _screen_with_config(
             run_id=run_id,
             degradation=[*degradation, "No candidates after daily hard filter"],
             snapshot_source=snapshot_source,
+            **provenance,
             source_errors=source_errors,
             post_analyzers=analyzer_names,
             daily_enriched=daily_enriched,
@@ -667,6 +680,7 @@ def _screen_with_config(
         ranking_mode="llm" if llm_ranked else "factor",
         degradation=degradation,
         snapshot_source=snapshot_source,
+        **provenance,
         source_errors=source_errors,
         deep_analysis_requested=("dsa" in analyzer_names),
         post_analyzers=analyzer_names,

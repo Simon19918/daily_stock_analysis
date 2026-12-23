@@ -259,6 +259,35 @@ def test_only_captured_agent_evidence_repairs_a_pre_search_snapshot() -> None:
     assert "example.invalid" not in json.dumps(overview)
 
 
+def test_holder_coverage_round_trip_exposes_counts_only() -> None:
+    pack = _pack()
+    coverage = {"known": 8, "derived": 0, "entrants": 2, "aggregate": True}
+    pack.blocks["fundamentals"] = AnalysisContextBlock(
+        status=ContextFieldStatus.AVAILABLE,
+        metadata={"holder_coverage": {**coverage, "holder_name": "private"}},
+    )
+    overview = render_analysis_context_pack_overview(pack)
+    saved = extract_analysis_context_pack_overview({"analysis_context_pack_overview": overview})
+    block = next(b for b in saved["blocks"] if b["key"] == "fundamentals")
+    assert block["holder_coverage"] == coverage
+
+
+def test_legacy_holder_timeout_uses_saved_evidence_only() -> None:
+    snapshot = {
+        "analysis_context_pack_overview": {
+            "subject": {"code": "A"}, "blocks": [{"key": "fundamentals", "status": "partial"}],
+        },
+        "enhanced_context": {"fundamental_context": {
+            "coverage": {"institution": "partial"},
+            "institution": {"errors": ["fundamental_bundle timeout", "private"]},
+        }},
+    }
+    block = extract_analysis_context_pack_overview(snapshot)["blocks"][0]
+    assert block["missing_reasons"] == ["institution_fallback_timeout"]
+    assert "holder_coverage" not in block
+    assert "private" not in str(block)
+
+
 def test_extract_and_sanitize_handle_json_snapshot_strings() -> None:
     overview = render_analysis_context_pack_overview(_pack(), report_language="zh")
     snapshot = json.dumps(

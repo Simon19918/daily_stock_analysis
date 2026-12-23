@@ -192,6 +192,13 @@ class AnalysisContextPackOverviewSubject(BaseModel):
     market: Optional[str] = Field(None, description="市场")
 
 
+class HolderCoverage(BaseModel):
+    known: int = Field(ge=0, le=10)
+    derived: int = Field(ge=0, le=10)
+    entrants: int = Field(ge=0, le=10)
+    aggregate: bool = False
+
+
 class AnalysisContextPackOverviewBlock(BaseModel):
     """AnalysisContextPack 可见摘要数据块"""
 
@@ -213,6 +220,7 @@ class AnalysisContextPackOverviewBlock(BaseModel):
     fetched_at: Optional[str] = Field(None, description="数据抓取时间，不代表观测时间")
     warnings: List[str] = Field(default_factory=list, description="数据块告警码")
     missing_reasons: List[str] = Field(default_factory=list, description="缺失原因")
+    holder_coverage: Optional[HolderCoverage] = None
 
 
 class AnalysisContextPackOverviewCounts(BaseModel):

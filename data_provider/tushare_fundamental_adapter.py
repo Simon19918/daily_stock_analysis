@@ -17,6 +17,53 @@ def _number(value):
     return value if value is not None and math.isfinite(value) else None
 
 
+def _holder_changes(holders):
+    """Separate individual changes from the change in two complete top-ten totals."""
+    if holders.empty or "holder_name" not in holders:
+        return {}, {}
+    periods = []
+    for _, group in holders.groupby("end_date", sort=False):
+        names = group.holder_name.fillna("").str.strip()
+        if len(names) != 10 or names.isna().any() or names.eq("").any() or not names.is_unique:
+            break
+        periods.append(dict(zip(names, group.to_dict("records"))))
+    if not periods:
+        return {}, {}
+    current = periods[0]
+    previous = periods[1] if len(periods) == 2 else {}
+
+    def shares(row):
+        value = _number(row.get("hold_amount"))
+        return int(value) if value is not None and value > 0 and value.is_integer() else None
+
+    changes = []
+    derived = 0
+    for name, row in current.items():
+        change = _number(row.get("hold_change"))
+        if change is None and name in previous:
+            now, before = shares(row), shares(previous[name])
+            if now is not None and before is not None:
+                change = now - before
+                derived += 1
+        if change is not None:
+            changes.append(change)
+
+    entrants = len(current.keys() - previous.keys()) if previous else 0
+    coverage = {"known": len(changes), "derived": derived, "entrants": entrants}
+    data = {}
+    if len(changes) == 10:
+        data["top10_holder_change"] = sum(changes)
+    elif changes:
+        data["known_holder_change_sum"] = sum(changes)
+    if previous and entrants and len(changes) < 10:
+        now = [shares(row) for row in current.values()]
+        before = [shares(row) for row in previous.values()]
+        if None not in now and None not in before:
+            data["top10_total_shares_delta"] = sum(now) - sum(before)
+            coverage["aggregate"] = True
+    return data, coverage
+
+
 def get_tushare_stock_flow(fetcher, code: str) -> dict:
     """Compute main-order net amounts in yuan for consecutive completed CN sessions."""
     now = fetcher._get_china_now()
@@ -169,12 +216,8 @@ def get_tushare_fundamentals(fetcher, code: str, today: date, budget: float, run
         if dividend:
             earnings["dividend"] = dividend
 
-    holders = reports("top10_holders", "holder_name,hold_change")
-    if not holders.empty and {"holder_name", "hold_change"} <= set(holders):
-        current = holders[holders.end_date == holders.iloc[0].end_date]
-        changes = [_number(value) for value in current.hold_change]
-        if len(changes) == current.holder_name.nunique() == 10 and None not in changes:
-            result["institution"]["top10_holder_change"] = sum(changes)
+    holders = reports("top10_holders", "holder_name,hold_amount,hold_change")
+    result["institution"], result["holder_coverage"] = _holder_changes(holders)
 
     forecast = reports("forecast", "type,summary")
     if not forecast.empty:
