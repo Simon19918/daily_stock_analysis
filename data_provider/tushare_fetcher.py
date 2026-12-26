@@ -543,9 +543,8 @@ class TushareFetcher(BaseFetcher):
         if denied_reason is not None:
             logger.debug(
                 "[Tushare] API %s is circuit-broken due to insufficient permissions/points, "
-                "switching to fallback source: %s",
+                "request skipped",
                 method_name,
-                denied_reason,
             )
             raise TusharePermissionError(method_name, denied_reason)
 
@@ -563,10 +562,9 @@ class TushareFetcher(BaseFetcher):
                     cooldown_min = max(int(round(self._permission_cooldown_seconds / 60.0)), 1)
                     logger.warning(
                         "[Tushare] API %s lacks permission or points; circuit-broken and "
-                        "falling back to backup source (cooldown %d min): %s",
+                        "cooldown %d min",
                         method_name,
                         cooldown_min,
-                        raw_msg,
                     )
                 if isinstance(exc, TusharePermissionError):
                     raise
@@ -1239,7 +1237,61 @@ class TushareFetcher(BaseFetcher):
 
         return None
 
-    def get_market_stats(self, *, allow_cache: bool = True) -> Optional[dict]:
+    def get_traded_symbols(self, day: str) -> frozenset[str]:
+        """Use the same dated full-market universe as the close review, excluding suspended stocks."""
+        cached_day, symbols = getattr(self, "_verified_daily_symbols", (None, None))
+        if cached_day == day:
+            return symbols
+        daily = self._invoke_pro_api("daily", trade_date=day, fields="ts_code,trade_date")
+        if (daily is None or len(daily) < 3000 or not {"trade_date", "ts_code"}.issubset(daily.columns)
+                or not daily.trade_date.astype(str).eq(day).all() or not daily.ts_code.is_unique
+                or daily.ts_code.isna().any()):
+            raise ValueError("invalid daily universe for sector flow")
+        return frozenset(daily.ts_code)
+
+    def _official_close_stats(self, day: str, daily: pd.DataFrame) -> Optional[dict]:
+        """Match the portfolio's dated close and exchange price-limit convention."""
+        import numpy as np
+
+        def checked(frame, api, columns):
+            required = {"trade_date", "ts_code", *columns}
+            if (frame is None or frame.empty or not required.issubset(frame.columns)
+                    or not frame["trade_date"].astype(str).eq(day).all()
+                    or frame["ts_code"].isna().any() or frame["ts_code"].duplicated().any()):
+                logger.warning("[Tushare] api=%s trade_date=%s invalid date, schema or symbols rows=%d",
+                               api, day, 0 if frame is None else len(frame))
+                return None
+            return frame.set_index("ts_code")[columns].apply(pd.to_numeric, errors="coerce")
+
+        prices = checked(daily, "daily", ["close", "pre_close", "amount"])
+        if prices is None:
+            return None
+        if (len(prices) < 3000 or not np.isfinite(prices.to_numpy(dtype=float)).all()
+                or (prices[["close", "pre_close"]] <= 0).any().any() or (prices.amount < 0).any()):
+            logger.warning("[Tushare] api=daily trade_date=%s invalid prices or coverage rows=%d", day, len(prices))
+            return None
+        raw = self._call_api_with_rate_limit("stk_limit", trade_date=day)
+        limits = checked(raw, "stk_limit", ["up_limit", "down_limit"])
+        if limits is None:
+            return None
+        limits = limits.reindex(prices.index)
+        valid = (limits.gt(0) & np.isfinite(limits)).all(axis=1)
+        if valid.mean() < 0.97:
+            logger.warning("[Tushare] api=stk_limit trade_date=%s coverage=%d/%d", day, valid.sum(), len(prices))
+            return None
+        logger.info("[Tushare] close trade_date=%s daily=%d stk_limit=%d", day, len(prices), valid.sum())
+        self._verified_daily_symbols = day, frozenset(prices.index)
+        return dict(
+            trade_date=datetime.strptime(day, "%Y%m%d").date().isoformat(),
+            up_count=int((prices.close > prices.pre_close).sum()),
+            down_count=int((prices.close < prices.pre_close).sum()),
+            flat_count=int((prices.close == prices.pre_close).sum()),
+            limit_up_count=int((prices.close == limits.up_limit).sum()),
+            limit_down_count=int((prices.close == limits.down_limit).sum()),
+            total_amount=float(prices.amount.sum()) / 100000,
+        )
+
+    def get_market_stats(self, *, allow_cache: bool = True, official_close: bool = False) -> Optional[dict]:
         """
         获取市场涨跌统计 (Tushare Pro)
         2000积分 每天访问该接口 ts.pro_api().rt_k 两次
@@ -1251,7 +1303,7 @@ class TushareFetcher(BaseFetcher):
             return None
 
         try:
-            logger.info("[Tushare] Fetching market stats via ts.pro_api()...")
+            logger.info("[Tushare] Fetching market stats official_close=%s", official_close)
             
             # 获取当前中国时间，判断是否在交易时间内
             china_now = self._get_china_now()
@@ -1260,54 +1312,48 @@ class TushareFetcher(BaseFetcher):
 
             trade_dates = self._get_trade_dates(current_date)
             if not trade_dates:
+                logger.warning("[Tushare] api=trade_cal date=%s no trading sessions", current_date)
                 return None
 
-            if current_date in trade_dates:
-                if current_clock < '09:30' or current_clock > '16:30':
-                    use_realtime = False
-                else:
-                    use_realtime = True
-            else:
-                use_realtime = False
+            use_realtime = current_date in trade_dates and current_clock >= '09:30' and (
+                current_clock < '15:00' if official_close else current_clock <= '16:30'
+            )
 
-            # 若实盘的时候使用 则使用其他可以实盘获取的数据源 akshare、efinance
             if use_realtime:
                 if self.is_api_denied("rt_k"):
+                    logger.warning("[Tushare] api=rt_k date=%s permission cooldown active", current_date)
                     return None
                 try:
                     df = self._call_api_with_rate_limit("rt_k", ts_code='3*.SZ,6*.SH,0*.SZ,92*.BJ')
-                    if df is not None and not df.empty:
-                        return self._calc_market_stats(df)
+                    stats = self._calc_market_stats(df) if df is not None and not df.empty else None
+                    if not stats:
+                        logger.warning("[Tushare] api=rt_k date=%s empty or invalid data", current_date)
+                    return stats
                 except TusharePermissionError:
                     return None
                 except Exception as e:
-                    logger.error(f"[Tushare] ts.pro_api().rt_k failed to fetch realtime data: {e}")
+                    logger.error("[Tushare] api=rt_k date=%s failed error=%s", current_date, type(e).__name__)
                     return None
             else:
+                last_date = self._pick_trade_date(
+                    trade_dates, use_today=current_date not in trade_dates or current_clock >= '09:30'
+                )
 
-                if current_date not in trade_dates:
-                    last_date = self._pick_trade_date(trade_dates, use_today=True)  # 拿最近的日期
-                else:
-                    if current_clock < '09:30': 
-                        last_date = self._pick_trade_date(trade_dates, use_today=False)  # 拿取前一天的数据
-                    else:  # 即 '> 16:30'                  
-                        last_date = self._pick_trade_date(trade_dates, use_today=True)  # 拿取当天的数据
-
-                if last_date is None or self.is_api_denied("daily") or self.is_api_denied("stock_basic"):
+                if last_date is None:
+                    logger.warning("[Tushare] No close date resolved for %s", current_date)
                     return None
 
                 try:
-                    df = self._call_api_with_rate_limit(
-                        "daily",
-                        ts_code='3*.SZ,6*.SH,0*.SZ,92*.BJ',
-                        start_date=last_date,
-                        end_date=last_date,
-                    )
+                    # daily accepts a full-market trade_date, not rt_k wildcard codes.
+                    df = self._call_api_with_rate_limit("daily", trade_date=last_date)
                     if df is None or df.empty:
+                        logger.warning("[Tushare] api=daily trade_date=%s rows=0", last_date)
                         return None
                     # 为防止不同接口返回的列名大小写不一致（例如 rt_k 返回小写，daily 返回大写），统一将列名转为小写
                     df = df.copy()
                     df.columns = [col.lower() for col in df.columns]
+                    if official_close:
+                        return self._official_close_stats(last_date, df)
 
                     # 获取股票基础信息（包含代码和名称）
                     df_basic = self._call_api_with_rate_limit("stock_basic", fields='ts_code,name')
@@ -1329,12 +1375,12 @@ class TushareFetcher(BaseFetcher):
                 except TusharePermissionError:
                     return None
                 except Exception as e:
-                    logger.error(f"[Tushare] ts.pro_api().daily failed to fetch data: {e}")
+                    logger.error("[Tushare] close trade_date=%s failed error=%s", last_date, type(e).__name__)
                     
 
             
         except Exception as e:
-            logger.error(f"[Tushare] Failed to fetch market stats: {e}")
+            logger.error("[Tushare] Market statistics failed error=%s", type(e).__name__)
 
         return None
     

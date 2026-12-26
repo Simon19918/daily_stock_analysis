@@ -15,7 +15,7 @@ import logging
 import re
 import time
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime
 from inspect import getattr_static
 from typing import Optional, Dict, Any, List, Tuple, Callable
 
@@ -241,6 +241,8 @@ class MarketOverview:
         ))
 
     tencent_stats_coverage: tuple[int, int] | None = None
+    sector_trade_date: Optional[str] = None
+    sector_capital_flow: Dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass
@@ -284,8 +286,19 @@ class MarketAnalyzer:
         self.config = config or get_config()
         self.search_service = search_service
         self.analyzer = analyzer
-        self.data_manager = DataFetcherManager()
         self.region = region if region in ("cn", "us", "hk", "jp", "kr", "tw", "au") else "cn"
+        self._tushare_only = self.region == "cn" and getattr(self.config, "market_review_cn_tushare_only", False) is True
+        self._qt_sectors = None
+        if self._tushare_only:
+            from data_provider.qt_sector import QtSectorReader
+            from data_provider.tushare_fetcher import TushareFetcher
+            self.data_manager = TushareFetcher()
+            env_file = getattr(self.config, "qt_sector_env_file", None)
+            if isinstance(env_file, str) and env_file.strip():
+                self._qt_sectors = QtSectorReader(env_file.strip(), self.data_manager)
+            logger.info("[Market] CN review provider=TushareFetcher fallback=disabled")
+        else:
+            self.data_manager = DataFetcherManager()
         self.profile: MarketProfile = get_profile(self.region)
         self.strategy = get_market_strategy_blueprint(self.region)
 
@@ -774,7 +787,7 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
         Returns:
             MarketOverview: 市场概览数据对象
         """
-        now = get_market_now(self.region) if self.region in {"tw", "au"} else datetime.now()
+        now = get_market_now(self.region) if self._tushare_only or self.region in {"tw", "au"} else datetime.now()
         today = now.strftime('%Y-%m-%d')
         overview = MarketOverview(date=today)
         
@@ -786,12 +799,29 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
         if self.profile.has_market_stats:
             self._emit_progress(progress_callback, 30, self._stage_progress_message("market_stats"))
             self._get_market_statistics(overview)
+            if self._tushare_only:
+                missing = []
+                if not any(index.code == "000001" for index in overview.indices):
+                    missing.append("index_daily")
+                if not overview.has_market_stats:
+                    missing.append("market_stats")
+                if missing:
+                    raise RuntimeError(f"Tushare Pro 行情未就绪（{', '.join(missing)}），已禁用其他行情源")
 
         # 3. 获取板块涨跌榜（A 股有，美股暂无）
         if self.profile.has_sector_rankings:
             self._emit_progress(progress_callback, 45, self._stage_progress_message("sector_rankings"))
             self._get_sector_rankings(overview)
-            self._get_concept_rankings(overview)
+            if self._qt_sectors and overview.sector_trade_date:
+                try:
+                    overview.sector_capital_flow = self._qt_sectors.get_sector_capital_flow(
+                        overview.sector_trade_date
+                    )
+                except Exception as exc:
+                    logger.warning("[Market] SW2021 sector flow unavailable for %s (%s)",
+                                   overview.sector_trade_date, type(exc).__name__)
+            if not self._tushare_only:
+                self._get_concept_rankings(overview)
         
         # 4. 获取北向资金（可选）
         # self._get_north_flow(overview)
@@ -846,7 +876,10 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
         try:
             logger.info("[Market] %s action=get_market_stats status=start", self._log_context())
 
-            stats = self.data_manager.get_market_stats(purpose=f"market_review:{self.region}")
+            if self._tushare_only:
+                stats = self.data_manager.get_market_stats(official_close=True)
+            else:
+                stats = self.data_manager.get_market_stats(purpose=f"market_review:{self.region}")
 
             if stats:
                 overview.up_count = stats.get('up_count', 0)
@@ -856,6 +889,8 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
                 overview.limit_down_count = stats.get('limit_down_count', 0)
                 overview.total_amount = stats.get('total_amount', 0.0)
                 overview.market_stats_received = True
+                if self._tushare_only:
+                    overview.sector_trade_date = stats.get("trade_date")
 
                 coverage = stats.get("coverage")
                 if coverage:
@@ -882,7 +917,16 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
         try:
             logger.info("[Market] %s action=get_sector_rankings status=start", self._log_context())
 
-            top_sectors, bottom_sectors = self.data_manager.get_sector_rankings(5)
+            if getattr(self, "_qt_sectors", None):
+                # 仅接受本次已核实的收盘日，不能把前日行业涨跌榜混入盘中行情。
+                if not overview.sector_trade_date:
+                    return
+                top_sectors, bottom_sectors = self._qt_sectors.get_sector_rankings(
+                    5, day=date.fromisoformat(overview.sector_trade_date)
+                )
+                logger.info("[qt.trade_sector_daily] fetched sector rankings for %s", overview.sector_trade_date)
+            else:
+                top_sectors, bottom_sectors = self.data_manager.get_sector_rankings(5) or ([], [])
 
             if top_sectors or bottom_sectors:
                 overview.top_sectors = [row for row in top_sectors if row["change_pct"] > 0]
@@ -1375,6 +1419,10 @@ Focus on index trend, liquidity, and sector rotation to shape the next-session t
             "markdown_report": report,
         }
 
+        if overview.sector_trade_date and (overview.top_sectors or overview.bottom_sectors):
+            payload["sectors"]["trade_date"] = overview.sector_trade_date
+        if overview.sector_capital_flow:
+            payload["sector_capital_flow"] = overview.sector_capital_flow
         if light is not None:
             payload["market_light"] = light
 
@@ -2540,6 +2588,26 @@ Focus on specific themes when available. Use broad industries as context."""
                 data_limit_lines.append(f"- {source_note}")
             if data_limit_lines:
                 data_limits_block = "## 数据边界\n" + "\n".join(data_limit_lines)
+
+        flow = overview.sector_capital_flow
+        if flow:
+            def amounts(side):
+                return ", ".join(f"{r['name']} {r['net_inflow']:+,.0f}" for r in flow[side]) or "—"
+
+            coverage = f"{flow['stock_count']}/{flow['traded_count']}"
+            missing = f"{flow['unclassified_count']} ({flow['unclassified_net_inflow']:+,.0f})"
+            if review_language == "en":
+                sector_block += (
+                    f"\nSW2021 L2 large and extra-large order net flows (CNY), {flow['trade_date']}. "
+                    f"Coverage {coverage}. Unclassified stocks excluded {missing}."
+                    f"\nNet inflows {amounts('top')}\nNet outflows {amounts('bottom')}"
+                )
+            else:
+                sector_block += (
+                    f"\n{flow['trade_date']} 申万二级行业主力净流入（大单和特大单合计，元），"
+                    f"已归属 {coverage} 只，未归属股票数及净额 {missing}，不计入排名。"
+                    f"\n净流入行业 {amounts('top')}\n净流出行业 {amounts('bottom')}"
+                )
 
         data_no_indices_hint = (
             "注意：由于行情数据获取失败，请主要根据【市场新闻】进行定性分析和总结，不要编造具体的指数点位。"

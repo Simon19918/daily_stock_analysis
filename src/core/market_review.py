@@ -127,6 +127,7 @@ def coerce_market_overview_from_payload(
 
     breadth = payload.get("breadth") if isinstance(payload.get("breadth"), Mapping) else {}
     sectors = payload.get("sectors") if isinstance(payload.get("sectors"), Mapping) else {}
+    flow = payload.get("sector_capital_flow")
     concepts = payload.get("concepts") if isinstance(payload.get("concepts"), Mapping) else {}
     top_sectors = [dict(r) for r in (sectors.get("top") or []) if isinstance(r, Mapping)]
     bottom_sectors = [dict(r) for r in (sectors.get("bottom") or []) if isinstance(r, Mapping)]
@@ -167,6 +168,8 @@ def coerce_market_overview_from_payload(
         total_amount=_safe_float(breadth.get("total_amount")) if is_cn else 0.0,
         top_sectors=top_sectors,
         bottom_sectors=bottom_sectors,
+        sector_trade_date=sectors.get("trade_date") if is_cn else None,
+        sector_capital_flow=dict(flow) if is_cn and isinstance(flow, Mapping) else {},
         top_concepts=top_concepts,
         bottom_concepts=bottom_concepts,
     )
@@ -260,6 +263,8 @@ def _build_multi_market_overview(
         total_amount=_safe_float(getattr(cn_ov, "total_amount", 0.0)) if cn_ov is not None else 0.0,
         top_sectors=list(getattr(board_source, "top_sectors", None) or []) if board_source is not None else [],
         bottom_sectors=list(getattr(board_source, "bottom_sectors", None) or []) if board_source is not None else [],
+        sector_trade_date=getattr(cn_ov, "sector_trade_date", None),
+        sector_capital_flow=getattr(cn_ov, "sector_capital_flow", None) or {},
         top_concepts=list(getattr(board_source, "top_concepts", None) or []) if board_source is not None else [],
         bottom_concepts=list(getattr(board_source, "bottom_concepts", None) or []) if board_source is not None else [],
     )

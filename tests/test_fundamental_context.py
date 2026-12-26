@@ -43,6 +43,115 @@ class _DummyBoardFetcher:
 
 
 class TestFundamentalContext(unittest.TestCase):
+    def test_strict_local_industry_failure_does_not_activate_another_vendor(self):
+        from unittest.mock import Mock
+
+        vendor = Mock(name="external")
+        vendor.name = "external"
+        cfg = SimpleNamespace(market_review_cn_tushare_only=True, qt_sector_env_file="unused")
+        with patch("src.config.get_config", return_value=cfg), \
+                patch.object(DataFetcherManager, "_init_default_fetchers", lambda m: m._fetchers.append(vendor)):
+            manager = DataFetcherManager()
+        with patch.object(manager._qt_sectors, "_read", side_effect=OSError("private_detail")):
+            self.assertEqual(manager.get_sector_rankings(), ([], []))
+            self.assertEqual(manager.get_belong_boards("600001"), [])
+            self.assertEqual(manager.get_concept_rankings(), ([], []))
+            self.assertEqual(manager.get_board_movers_sample_rankings(), ([], []))
+        vendor.get_sector_rankings.assert_not_called()
+        vendor.get_belong_board.assert_not_called()
+        vendor.get_concept_rankings.assert_not_called()
+        vendor.get_board_movers_sample_rankings.assert_not_called()
+
+    def test_qt_stock_and_sector_moneyflow_share_dates_units_and_avoid_external_fallback(self):
+        from data_provider.qt_sector import QtSectorReader
+        from data_provider.tushare_fetcher import TushareFetcher
+
+        fetcher = TushareFetcher.__new__(TushareFetcher)
+        fetcher._api = object()
+        manager = DataFetcherManager(fetchers=[fetcher])
+        reader = manager._qt_sectors = QtSectorReader("unused", fetcher)
+        cfg = SimpleNamespace(tushare_token="configured", market_review_cn_tushare_only=True)
+        symbols = ["000541.SZ", "600001.SH", "000002.SZ", "920111.BJ"]
+        rows = pd.DataFrame([
+            dict(ts_code=s, trade_date="20260605", buy_lg_amount=x, sell_lg_amount=2,
+                 buy_elg_amount=1.25, sell_elg_amount=0.25, net_mf_amount=9999)
+            for s, x in zip(symbols, [4, 0.5, 0, 3])
+        ])
+        members = [(symbols[0], "A", "照明"), (symbols[1], "A", "照明"), (symbols[2], "B", "电池")]
+        calls = []
+
+        def api(method, **kwargs):
+            self.assertEqual(method, "moneyflow")
+            if "ts_code" in kwargs:
+                return rows.iloc[:1]
+            calls.append(kwargs["trade_date"])
+            return rows
+
+        with patch("src.config.get_config", return_value=cfg), \
+                patch.object(fetcher, "_get_china_now", return_value=datetime(2026, 6, 6, 10)), \
+                patch.object(fetcher, "_get_trade_dates", return_value=["20260605"]), \
+                patch.object(fetcher, "_invoke_pro_api", side_effect=api) as pro, \
+                patch.object(fetcher, "get_traded_symbols", return_value=set(symbols)), \
+                patch.object(reader, "_read", return_value=members), \
+                patch.object(manager._fundamental_adapter, "get_sector_capital_flow") as sectors, \
+                patch.object(manager._fundamental_adapter, "get_capital_flow") as backup:
+            ctx = manager.get_capital_flow_context("000541", budget_seconds=3)
+            self.assertEqual(ctx["data"]["stock_flow"]["main_net_inflow"], 30000)
+            result = ctx["data"]["sector_rankings"]
+            self.assertEqual(result["trade_date"], "2026-06-05")
+            self.assertEqual(result["top"], [{"name": "照明", "net_inflow": 25000}])
+            self.assertEqual(result["bottom"], [{"name": "电池", "net_inflow": -10000}])
+            self.assertEqual((result["stock_count"], result["traded_count"]), (3, 4))
+            self.assertEqual((result["unclassified_count"], result["unclassified_net_inflow"]), (1, 20000))
+            self.assertEqual(calls, ["20260605"])
+            with patch.object(reader, "get_sector_capital_flow", side_effect=TimeoutError("private_detail")):
+                partial = manager.get_capital_flow_context("000541", budget_seconds=3)
+                self.assertEqual(partial["data"]["stock_flow"], ctx["data"]["stock_flow"])
+                self.assertEqual(partial["data"]["sector_rankings"], {"top": [], "bottom": []})
+                self.assertNotIn("private_detail", str(partial))
+            pro.side_effect = TimeoutError("private_detail")
+            failed = manager.get_capital_flow_context("000541", budget_seconds=3)
+            self.assertEqual(failed["status"], "failed")
+            self.assertNotIn("private_detail", str(failed))
+            sectors.assert_not_called()
+            backup.assert_not_called()
+
+    def test_sector_flow_rejects_partial_or_ambiguous_inputs_and_recovers(self):
+        from data_provider.qt_sector import QtSectorReader
+        from unittest.mock import Mock
+
+        fetcher = Mock()
+        fetcher._token_scope = ("test", "test")
+        self.enterContext(patch.object(QtSectorReader, "_flow_cache", None))
+        fetcher.get_traded_symbols.return_value = {"600001.SH", "000001.SZ"}
+        reader = QtSectorReader("unused", fetcher)
+        rows = pd.DataFrame([dict(ts_code=code, trade_date="20260605", buy_lg_amount=2,
+                                  sell_lg_amount=1, buy_elg_amount=3, sell_elg_amount=2)
+                             for code in sorted(fetcher.get_traded_symbols.return_value)])
+        members = [("600001.SH", "1", "A"), ("000001.SZ", "2", "B")]
+        with patch.object(reader, "_read", return_value=members) as read:
+            for invalid in (rows.iloc[:1], rows.assign(trade_date="20260604"),
+                            pd.concat([rows, rows.iloc[:1]]), rows.assign(buy_lg_amount=-1),
+                            rows.assign(buy_lg_amount=np.nan)):
+                fetcher._invoke_pro_api.return_value = invalid
+                with self.assertRaises(ValueError):
+                    reader.get_sector_capital_flow("2026-06-05")
+            fetcher._invoke_pro_api.return_value = rows
+            read.return_value = members + [("600001.SH", "2", "B")]
+            with self.assertRaises(ValueError):
+                reader.get_sector_capital_flow("2026-06-05")
+            read.return_value = members
+            result = reader.get_sector_capital_flow("2026-06-05")
+            self.assertEqual([x["name"] for x in result["top"]], ["A", "B"])
+            self.assertFalse(result["bottom"])
+            result["top"].clear()
+            fetcher._invoke_pro_api.reset_mock()
+            self.assertTrue(reader.get_sector_capital_flow("2026-06-05")["top"])
+            fetcher._invoke_pro_api.assert_not_called()
+            with self.assertRaises(ValueError):
+                reader.get_sector_capital_flow("2026-06-08")
+            fetcher._invoke_pro_api.assert_called_once()
+
     def test_local_industry_keeps_concepts_and_survives_external_failure(self):
         from data_provider.qt_sector import QtSectorReader
 

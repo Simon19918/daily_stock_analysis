@@ -1908,6 +1908,12 @@ def _build_screening_dsa_daily_history_fetcher() -> Optional[Callable[..., Any]]
         cache_dir: str | Path | None = None,
         cache_ttl_seconds: float | None = None,
     ) -> Any:
+        if source == "tushare":
+            # The shared DSA history loader can return other providers or their cached bars.
+            return original_fetch(
+                code, lookback_days=lookback_days, source=source, retries=retries,
+                cache_dir=cache_dir, cache_ttl_seconds=cache_ttl_seconds,
+            )
         stale_dsa_history = None
         try:
             dsa_df, dsa_source = get_dsa_daily_history(code, lookback_days=lookback_days)

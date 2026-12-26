@@ -64,6 +64,24 @@ def _holder_changes(holders):
     return data, coverage
 
 
+FLOW_COLUMNS = ("buy_lg_amount", "sell_lg_amount", "buy_elg_amount", "sell_elg_amount")
+
+
+def main_net_yuan(values) -> Decimal:
+    """大单和特大单净买入。Tushare 的金额单位为万元。"""
+    try:
+        amounts = [Decimal(str(value)) for value in values]
+    except InvalidOperation:
+        raise ValueError("invalid moneyflow amounts") from None
+    if not all(v.is_finite() and v >= 0 for v in amounts):
+        raise ValueError("invalid moneyflow amounts")
+    buy, sell, extra_buy, extra_sell = amounts
+    net = (buy - sell + extra_buy - extra_sell) * 10000
+    if not math.isfinite(float(net)):
+        raise ValueError("invalid moneyflow net amount")
+    return net
+
+
 def get_tushare_stock_flow(fetcher, code: str) -> dict:
     """Compute main-order net amounts in yuan for consecutive completed CN sessions."""
     now = fetcher._get_china_now()
@@ -77,7 +95,7 @@ def get_tushare_stock_flow(fetcher, code: str) -> dict:
         raise ValueError("missing trading calendar")
 
     symbol = fetcher._convert_stock_code(code)
-    columns = ["buy_lg_amount", "sell_lg_amount", "buy_elg_amount", "sell_elg_amount"]
+    columns = list(FLOW_COLUMNS)
     frame = fetcher._invoke_pro_api(
         "moneyflow", ts_code=symbol, start_date=sessions[-1], end_date=sessions[0],
         fields="ts_code,trade_date," + ",".join(columns),
@@ -91,16 +109,9 @@ def get_tushare_stock_flow(fetcher, code: str) -> dict:
         if len(rows) != 1:
             break
         try:
-            values = [Decimal(str(value)) for value in rows.iloc[0]]
-        except InvalidOperation:
+            amounts.append(main_net_yuan(rows.iloc[0]))
+        except ValueError:
             break
-        if not all(v.is_finite() and v >= 0 for v in values):
-            break
-        buy, sell, extra_buy, extra_sell = values
-        amount = (buy - sell + extra_buy - extra_sell) * 10000
-        if not math.isfinite(float(amount)):
-            break
-        amounts.append(amount)
     if not amounts:
         raise ValueError("missing or invalid latest moneyflow")
     return {

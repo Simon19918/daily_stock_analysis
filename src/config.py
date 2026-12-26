@@ -1731,6 +1731,7 @@ class Config:
     cross_asset_context_stale_days: int = 2
     # 大盘复盘市场区域：cn(A股)、hk(港股)、us(美股)、jp(日股)、kr(韩股)、tw(台股)、au(澳股)、both(全部七个市场)
     market_review_region: str = "cn"
+    market_review_cn_tushare_only: bool = False
     market_review_color_scheme: str = "green_up"
     # 交易日检查：默认启用，非交易日跳过执行；设为 false 或 --force-run 可强制执行（Issue #373）
     trading_day_check_enabled: bool = True
@@ -2793,6 +2794,7 @@ class Config:
             market_review_region=cls._parse_market_review_region(
                 os.getenv('MARKET_REVIEW_REGION', 'cn')
             ),
+            market_review_cn_tushare_only=os.getenv('MARKET_REVIEW_CN_TUSHARE_ONLY', '').strip().lower() == 'true',
             market_review_color_scheme=cls._parse_market_review_color_scheme(
                 os.getenv('MARKET_REVIEW_COLOR_SCHEME', 'green_up')
             ),

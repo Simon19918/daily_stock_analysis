@@ -46,6 +46,73 @@ run_market_review = market_review_module.run_market_review
 
 
 class MarketReviewLocalizationTestCase(unittest.TestCase):
+    def test_tushare_review_uses_qt_rankings_and_independent_dated_flow(self):
+        from src.market_analyzer import MarketAnalyzer
+        config = Config(market_review_cn_tushare_only=True, qt_sector_env_file="local")
+        with patch("src.market_analyzer.DataFetcherManager") as manager, patch(
+            "data_provider.tushare_fetcher.TushareFetcher"
+        ) as pro, patch("data_provider.qt_sector.QtSectorReader") as reader:
+            api, local = pro.return_value, reader.return_value
+            api.get_main_indices.return_value = [dict(
+                code="000001", name="上证指数", current=3500, change=0, change_pct=0,
+                open=3500, high=3500, low=3500, prev_close=3500, volume=1, amount=1, amplitude=0,
+            )]
+            api.get_market_stats.return_value = dict(up_count=500, down_count=4500, trade_date="2026-06-05")
+            local.get_sector_rankings.return_value = ([dict(name="保险", change_pct=1.5)], [])
+            flow = dict(top=[dict(name="电池", net_inflow=120000000)], bottom=[],
+                        trade_date="2026-06-05", stock_count=10, traded_count=11,
+                        unclassified_count=1, unclassified_net_inflow=4000000)
+            local.get_sector_capital_flow.return_value = flow
+            review = MarketAnalyzer(config=config, region="cn")
+            overview = review.get_market_overview()
+            payload = review.build_market_review_payload(overview, [], "market")
+            self.assertEqual(payload["sectors"]["top"][0]["name"], "保险")
+            self.assertEqual(payload["sector_capital_flow"], flow)
+            restored = market_review_module.coerce_market_overview_from_payload(payload)
+            self.assertEqual(restored.sector_capital_flow, flow)
+            self.assertEqual(restored.sector_trade_date, "2026-06-05")
+            self.assertIn("电池", review._build_review_prompt(overview, []))
+            local.get_sector_capital_flow.assert_called_once_with("2026-06-05")
+            local.get_sector_rankings.side_effect = ValueError("missing local bars")
+            self.assertEqual(review.get_market_overview().sector_capital_flow, flow)
+            local.get_sector_rankings.side_effect = None
+            local.get_sector_capital_flow.side_effect = TimeoutError("secret")
+            recovered = review.get_market_overview()
+            self.assertEqual(recovered.top_sectors[0]["name"], "保险")
+            self.assertFalse(recovered.sector_capital_flow)
+            api.get_sector_rankings.assert_not_called()
+            api.get_concept_rankings.assert_not_called()
+            manager.assert_not_called()
+
+    def test_cn_tushare_only_never_falls_back_or_calls_model_without_close(self):
+        from src.market_analyzer import MarketAnalyzer
+        config = Config(market_review_cn_tushare_only=True)
+        with patch("src.market_analyzer.DataFetcherManager") as manager, patch(
+            "data_provider.tushare_fetcher.TushareFetcher"
+        ) as pro:
+            review = MarketAnalyzer(config=config, region="cn")
+            pro.return_value.get_market_stats.return_value = None
+            pro.return_value.get_main_indices.return_value = []
+            with patch.object(review, "generate_market_review") as generate:
+                with self.assertRaisesRegex(RuntimeError, "Tushare"):
+                    review.run_daily_review_with_snapshot()
+                generate.assert_not_called()
+            manager.assert_not_called()
+            pro.return_value.get_market_stats.assert_called_once_with(official_close=True)
+            pro.return_value.get_main_indices.return_value = [dict(
+                code="000001", name="上证指数", current=3500, change=0, change_pct=0,
+                open=3500, high=3500, low=3500, prev_close=3500, volume=1, amount=1, amplitude=0,
+            )]
+            pro.return_value.get_market_stats.return_value = {"up_count": 735, "down_count": 4788}
+            pro.return_value.get_sector_rankings.return_value = None
+            overview = review.get_market_overview()
+            self.assertEqual(overview.up_count, 735)
+            self.assertEqual(overview.top_sectors, [])
+            pro.return_value.get_concept_rankings.assert_not_called()
+            manager.assert_not_called()
+            MarketAnalyzer(config=config, region="us")
+            manager.assert_called_once()
+
     def _make_notifier(self) -> MagicMock:
         notifier = MagicMock()
         notifier.save_report_to_file.return_value = "/tmp/market_review.md"

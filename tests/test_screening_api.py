@@ -3044,6 +3044,8 @@ class ScreeningOpportunitiesApiTestCase(unittest.TestCase):
                     "GEMINI_API_KEY": "outer-key",
                     "TUSHARE_TOKEN": "",
                     "SNAPSHOT_SOURCE_PRIORITY": "",
+                    "DAILY_SOURCE": "",
+                    "SCREENING_FALLBACK_SNAPSHOT_PATH": "",
                     "LLM_CANDIDATE_CONTEXT_ENABLED": "true",
                     "LLM_CANDIDATE_MULTIPLIER": "",
                     "LLM_MAX_CANDIDATES": "",
@@ -3567,6 +3569,17 @@ class ScreeningOpportunitiesApiTestCase(unittest.TestCase):
 
         self.assertEqual(captured["daily_source"], "akshare")
         self.assertEqual(payload["candidate_count"], 0)
+
+    def test_explicit_tushare_daily_never_uses_multi_provider_history(self) -> None:
+        with (
+            patch("src.services.screening.daily.fetch_daily_history", side_effect=RuntimeError("unavailable")) as pro,
+            patch("src.services.screening_service.get_dsa_daily_history") as mixed,
+        ):
+            fetch = screening_service._build_screening_dsa_daily_history_fetcher()
+            with self.assertRaisesRegex(RuntimeError, "unavailable"):
+                fetch("000001", source="tushare")
+            self.assertEqual(pro.call_args.kwargs["source"], "tushare")
+            mixed.assert_not_called()
 
     def test_dsa_daily_history_bridge_preserves_cache_kwargs_for_screening_fallback(self) -> None:
         import src.services.screening.daily as daily_module

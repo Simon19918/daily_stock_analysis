@@ -39,10 +39,20 @@ class _HangingConceptRankingFetcher:
     def __init__(self, delay_seconds: float = 0.5) -> None:
         self.calls = 0
         self.delay_seconds = delay_seconds
+        self.release = threading.Event()
+        self.workers = []
+
+    def close(self):
+        self.release.set()
+        for worker in self.workers:
+            worker.join(timeout=1)
+            if worker.is_alive():
+                raise AssertionError("Concept ranking worker did not exit")
 
     def get_concept_rankings(self, n: int = 5):
+        self.workers.append(threading.current_thread())
         self.calls += 1
-        time.sleep(self.delay_seconds)
+        self.release.wait(self.delay_seconds)
         return (
             [{"name": f"top-{n}", "change_pct": 1.0}],
             [{"name": f"bottom-{n}", "change_pct": -1.0}],
@@ -173,6 +183,7 @@ class PipelineRelatedBoardsTestCase(unittest.TestCase):
 
     def test_get_concept_rankings_for_market_no_long_block_with_hanging_fetcher(self) -> None:
         fetcher = _HangingConceptRankingFetcher()
+        self.addCleanup(fetcher.close)
         pipeline = StockAnalysisPipeline.__new__(StockAnalysisPipeline)
         pipeline.fetcher_manager = fetcher
         pipeline.market_hotspot_service = MarketHotspotService(

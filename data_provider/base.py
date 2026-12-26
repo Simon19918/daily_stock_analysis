@@ -724,6 +724,7 @@ class DataFetcherManager:
         self._stock_name_cache: Dict[str, str] = {}
         self._stock_name_cache_lock = RLock()
         self._qt_sectors = None
+        self._strict_cn_sectors = False
         
         if fetchers:
             # 按优先级排序
@@ -736,7 +737,9 @@ class DataFetcherManager:
             from src.config import get_config
             from .qt_sector import QtSectorReader
 
-            env_file = getattr(get_config(), "qt_sector_env_file", None)
+            config = get_config()
+            env_file = getattr(config, "qt_sector_env_file", None)
+            self._strict_cn_sectors = getattr(config, "market_review_cn_tushare_only", False) is True
             if isinstance(env_file, str) and env_file.strip():
                 self._qt_sectors = QtSectorReader(env_file.strip(), self._get_fetcher_by_name("TushareFetcher"))
         self._fundamental_adapter = AkshareFundamentalAdapter()
@@ -3413,6 +3416,8 @@ class DataFetcherManager:
             return []
         local = getattr(self, "_qt_sectors", None)
         industry = local.industry(stock_code) if local and not _is_etf_code(stock_code) else None
+        if getattr(self, "_strict_cn_sectors", False):
+            return [industry] if industry else []
         candidate_fetchers = [
             fetcher
             for fetcher in self._fetchers
@@ -5057,6 +5062,9 @@ class DataFetcherManager:
                 ["fundamental stage timeout"],
             )
         # Protect a successful stock flow from slow or unavailable sector rankings.
+        local = getattr(self, "_qt_sectors", None)
+        strict = getattr(config, "market_review_cn_tushare_only", False) is True
+        elapsed = 0
         pro_error = None
         if getattr(config, "tushare_token", None) and stock_code.isdigit() and len(stock_code) == 6:
             fetcher = self._get_fetcher_by_name("TushareFetcher")
@@ -5069,12 +5077,33 @@ class DataFetcherManager:
                 )
                 timeout = max(0.0, timeout - elapsed / 1000)
                 if flow:
+                    chain = [{"provider": "tushare.moneyflow", "result": "ok", "duration_ms": elapsed}]
+                    if local or strict:
+                        rankings = {"top": [], "bottom": []}
+                        errors = []
+                        if local:
+                            result, err, cost = self._run_with_timeout(
+                                lambda: local.get_sector_capital_flow(flow["trade_date"]),
+                                timeout, "sector_capital_flow",
+                                quarantine_key=("tushare", "sector_capital_flow"),
+                            )
+                            chain.append({"provider": local.flow_source, "duration_ms": cost,
+                                          "result": "ok" if result else "failed"})
+                            if result:
+                                rankings = result
+                                if result["unclassified_count"]:
+                                    errors.append(f"SW2021 L2 unclassified stocks: {result['unclassified_count']}")
+                            else:
+                                reason = "timeout" if "timeout" in str(err).lower() else "unavailable"
+                                errors.append(f"sector_capital_flow {reason}")
+                        return self._build_fundamental_block(
+                            "ok", {"stock_flow": flow, "sector_rankings": rankings}, chain, errors,
+                        )
                     sectors, sector_error, sector_ms = self._run_with_timeout(
                         self._fundamental_adapter.get_sector_capital_flow,
                         timeout / 2, "sector_capital_flow", quarantine_key=("akshare", "sector_capital_flow"),
                     )
                     sectors = sectors or {}
-                    chain = [{"provider": "tushare.moneyflow", "result": "ok", "duration_ms": elapsed}]
                     if sectors.get("source_chain"):
                         chain.extend(self._normalize_source_chain(
                             sectors["source_chain"], "sector_capital_flow", "ok", sector_ms,
@@ -5099,6 +5128,12 @@ class DataFetcherManager:
                     pro_error = "tushare.moneyflow: timeout"
                 else:
                     pro_error = "tushare.moneyflow: missing or invalid data"
+
+        if strict:
+            return self._build_fundamental_block(
+                "failed", {}, [{"provider": "tushare.moneyflow", "result": "failed", "duration_ms": elapsed}],
+                [pro_error or "tushare.moneyflow: unavailable"],
+            )
 
         # 主适配器（akshare/东财）在存在补充数据源时只分配部分预算；东财被限流时重试会耗尽
         # 全部预算，预留余量给实现了 get_capital_flow 的补充数据源（如妙想）。
@@ -5320,6 +5355,8 @@ class DataFetcherManager:
 
             local = getattr(self, "_qt_sectors", None)
             candidates = [local, *self._fetchers] if local else self._fetchers
+            if getattr(self, "_strict_cn_sectors", False):
+                candidates = [local] if local else [f for f in self._fetchers if f.name == "TushareFetcher"]
             for fetcher in candidates:
                 if not hasattr(fetcher, 'get_sector_rankings'):
                     continue
@@ -5392,6 +5429,9 @@ class DataFetcherManager:
 
     def get_concept_rankings(self, n: int = 5, *, specific_themes: bool = False) -> Tuple[List[Dict], List[Dict]]:
         """获取概念/题材涨跌榜（自动切换数据源）。"""
+        # 本地申万分类仅提供行业，严格模式不能从共享缓存取得其他供应商的题材榜。
+        if getattr(self, "_strict_cn_sectors", False):
+            return [], []
         try:
             normalized_n = int(n)
         except (TypeError, ValueError):
@@ -5445,6 +5485,8 @@ class DataFetcherManager:
 
     def get_board_movers_sample_rankings(self, n: int = 5) -> Tuple[List[Dict], List[Dict]]:
         """Load the board-movers sample separately from official concept rankings."""
+        if getattr(self, "_strict_cn_sectors", False):
+            return [], []
         for fetcher in self._get_fetchers_snapshot():
             fetch = getattr(fetcher, "get_board_movers_sample_rankings", None)
             if fetch is not None:

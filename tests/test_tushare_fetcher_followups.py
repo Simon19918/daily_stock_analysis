@@ -271,6 +271,44 @@ class TestTushareFetcherFollowUps(unittest.TestCase):
         self.assertEqual(indices[0]["current"], 3336.5)
         self.assertEqual(indices[0]["amount"], 0.0)
 
+    def test_review_close_uses_dated_daily_and_actual_limits(self):
+        fetcher = self._make_fetcher()
+        day = "20260317"
+        codes = [f"{i:06d}.SZ" for i in range(3000)]
+        daily = pd.DataFrame(dict(ts_code=codes, trade_date=day, close=10., pre_close=10., amount=1.))
+        daily.loc[0, "close"] = 10.5
+        daily.loc[1, "close"] = 9.5
+        limits = pd.DataFrame(dict(ts_code=codes, trade_date=day, up_limit=10.5, down_limit=9.5))
+        fetcher._api.daily.return_value = daily
+        fetcher._api.stk_limit.return_value = limits
+        with patch.object(fetcher, "_get_china_now", return_value=datetime(2026, 3, 17, 16)), patch.object(
+            fetcher, "_get_trade_dates", return_value=[day]
+        ):
+            stats = fetcher.get_market_stats(official_close=True)
+            fetcher._api.daily.assert_called_once_with(trade_date=day)
+            fetcher._api.stk_limit.assert_called_once_with(trade_date=day)
+            fetcher._api.rt_k.assert_not_called()
+            self.assertEqual(fetcher.get_traded_symbols(day), set(codes))
+            self.assertEqual(fetcher._api.daily.call_count, 1)
+            self.assertEqual(stats, dict(trade_date="2026-03-17", up_count=1, down_count=1, flat_count=2998,
+                                         limit_up_count=1, limit_down_count=1, total_amount=0.03))
+            with patch.object(fetcher, "_get_china_now", return_value=datetime(2026, 3, 17, 11)), patch.object(
+                fetcher, "is_api_denied", return_value=True
+            ):
+                self.assertIsNone(fetcher.get_market_stats(official_close=True))
+                self.assertEqual(fetcher._api.daily.call_count, 1)
+            with self.assertRaises(ValueError):
+                fetcher.get_traded_symbols("20260318")
+            for invalid in (limits.iloc[:0], limits.iloc[:500], limits.assign(trade_date="20260316")):
+                fetcher._api.stk_limit.return_value = invalid
+                with self.assertLogs("data_provider.tushare_fetcher", "WARNING") as logs:
+                    self.assertIsNone(fetcher.get_market_stats(official_close=True))
+                self.assertIn("stk_limit", " ".join(logs.output))
+            fetcher._api.daily.return_value = daily.iloc[:0]
+            with self.assertLogs("data_provider.tushare_fetcher", "WARNING") as logs:
+                self.assertIsNone(fetcher.get_market_stats(official_close=True))
+            self.assertIn("daily", " ".join(logs.output))
+
     def test_get_market_stats_handles_empty_daily_missing_basic_and_nan_names(self) -> None:
         fetcher = self._make_fetcher()
         fetcher._api.trade_cal.return_value = pd.DataFrame(
